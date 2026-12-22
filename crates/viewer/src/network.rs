@@ -15,6 +15,7 @@ use crate::connection;
 use crate::connection::Failure;
 
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
+#[cfg(windows)]
 pub const MAX_HELD_FRAMES: u32 = 3;
 
 /// Sends on its own thread, so a slow network freezes neither the window nor the video.
