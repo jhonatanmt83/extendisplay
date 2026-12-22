@@ -29,11 +29,16 @@ use protocol::discovery::Search;
 use protocol::store::Store;
 
 fn main() -> eframe::Result {
-    let mut message = None;
+    let mut message = unused_arguments(std::env::args().count() - 1);
     while let Some(connection) = choose(message.take())? {
         message = play(connection);
     }
     Ok(())
+}
+
+/// Earlier versions took the address and the code as arguments.
+fn unused_arguments(count: usize) -> Option<String> {
+    (count > 0).then(|| "This version takes no arguments. Choose your Mac here.".into())
 }
 
 /// Shows the list of Macs. Returns `None` when the user closes it.
@@ -80,4 +85,15 @@ fn play(connection: Connection) -> Option<String> {
 #[cfg(not(windows))]
 fn play(_: Connection) -> Option<String> {
     Some("Connected. The image is only shown on Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warns_that_arguments_are_not_used() {
+        assert_eq!(unused_arguments(0), None);
+        assert!(unused_arguments(2).unwrap().contains("no arguments"));
+    }
 }
