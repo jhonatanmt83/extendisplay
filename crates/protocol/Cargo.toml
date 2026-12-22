@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+if-addrs = "0.16.0"
 snow = { version = "0.10.3", default-features = false, features = [
     "default-resolver",
     "std",

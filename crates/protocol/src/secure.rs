@@ -188,6 +188,8 @@ pub fn accept(
         return Err(invalid("not a viewer").into());
     }
     if opening[4..6] != VERSION.to_be_bytes() {
+        // Closing with this unread would discard the refusal on its way.
+        receive(stream)?;
         return Err(refuse(stream, Refusal::Version));
     }
     match opening[6] {
@@ -493,6 +495,7 @@ mod tests {
             let viewer = scope.spawn(move || viewer(&mut TcpStream::connect(address).unwrap()));
             let (mut stream, _) = listener.accept().unwrap();
             let accepted = accept(&mut stream, host, door);
+            drop(stream);
             (accepted, viewer.join().unwrap())
         })
     }
@@ -591,6 +594,9 @@ mod tests {
             let mut opening = opening(RESUME);
             opening[5] ^= 1;
             stream.write_all(&opening).unwrap();
+            send(stream, &[0; 96]).unwrap();
+            // The host has already closed its side.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             receive_answer(stream)
         });
         assert!(matches!(accepted, Err(Error::Refused(Refusal::Version))));

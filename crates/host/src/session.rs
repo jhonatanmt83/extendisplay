@@ -15,7 +15,7 @@ use capture_poc::stats::percentile;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMTime;
 use objc2_core_video::CVImageBuffer;
-use protocol::secure::{self, Accepted};
+use protocol::secure::{self, Accepted, SecureReader, SecureWriter};
 use protocol::{HostMessage, PING_INTERVAL, SILENCE_LIMIT, ViewerMessage};
 
 use crate::gate::Gate;
@@ -24,6 +24,8 @@ use crate::pairing::Pairing;
 const MAX_FRAMES_IN_FLIGHT: usize = 4;
 const BITS_PER_SECOND: i32 = 20_000_000;
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+type Reader = SecureReader<BufReader<Connection>>;
 
 pub struct Display {
     pub id: u32,
@@ -52,29 +54,11 @@ pub fn run(
     pairing: &mut Pairing,
     stop: &AtomicBool,
 ) -> Result<String, String> {
-    let network = |e: io::Error| format!("network error: {e}");
     stream.set_nodelay(true).map_err(network)?;
     stream
         .set_write_timeout(Some(SILENCE_LIMIT))
         .map_err(network)?;
-    let mut connection = Connection {
-        stream: stream.try_clone().map_err(network)?,
-        deadline: Some(Instant::now() + SILENCE_LIMIT),
-    };
-    let (session, accepted) =
-        secure::accept(&mut connection, &pairing.identity(), pairing).map_err(|e| e.to_string())?;
-    let (mut reader, mut writer) = session.split(BufReader::new(connection), stream);
-    if ViewerMessage::read(&mut reader).map_err(network)? != ViewerMessage::Ready {
-        return Err("the viewer sent an unexpected message".into());
-    }
-    // Without frames to confirm, the viewer still answers the pings.
-    reader.get_mut().get_mut().deadline = None;
-    if let Accepted::Paired(viewer) = accepted {
-        pairing
-            .remember(viewer)
-            .map_err(|e| format!("could not remember the viewer: {e}"))?;
-        println!("viewer paired");
-    }
+    let (mut reader, mut writer) = greet(stream, pairing)?;
     HostMessage::Welcome {
         width: display.width,
         height: display.height,
@@ -247,6 +231,37 @@ impl Write for Connection {
     }
 }
 
+/// Returns the encrypted connection of a viewer that can come in.
+fn greet(
+    stream: &TcpStream,
+    pairing: &mut Pairing,
+) -> Result<(Reader, SecureWriter<TcpStream>), String> {
+    let mut connection = Connection {
+        stream: stream.try_clone().map_err(network)?,
+        deadline: Some(Instant::now() + SILENCE_LIMIT),
+    };
+    let (session, accepted) =
+        secure::accept(&mut connection, &pairing.identity(), pairing).map_err(|e| e.to_string())?;
+    let output = stream.try_clone().map_err(network)?;
+    let (mut reader, writer) = session.split(BufReader::new(connection), output);
+    if ViewerMessage::read(&mut reader).map_err(network)? != ViewerMessage::Ready {
+        return Err("the viewer sent an unexpected message".into());
+    }
+    // Without frames to confirm, the viewer still answers the pings.
+    reader.get_mut().get_mut().deadline = None;
+    if let Accepted::Paired(viewer) = accepted {
+        pairing
+            .remember(viewer)
+            .map_err(|e| format!("could not remember the viewer: {e}"))?;
+        println!("viewer paired");
+    }
+    Ok((reader, writer))
+}
+
+fn network(error: io::Error) -> String {
+    format!("network error: {error}")
+}
+
 fn encode(encoder: &Encoder, frame: Option<Frame>) -> Result<(), String> {
     match frame {
         Some(frame) => encoder.encode(&frame.image, frame.timestamp),
@@ -326,7 +341,53 @@ impl fmt::Display for Report {
 mod tests {
     use std::net::TcpListener;
 
+    use protocol::secure::{Identity, pair, resume};
+
     use super::*;
+    use crate::pairing::tests::Scratch;
+
+    /// Runs `greet` against a viewer that sends `first` through the encrypted session.
+    fn greet_with(
+        pairing: &mut Pairing,
+        connect: impl FnOnce(&mut TcpStream) -> secure::Session + Send,
+        first: &ViewerMessage,
+    ) -> bool {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut stream = TcpStream::connect(address).unwrap();
+                let session = connect(&mut stream);
+                let (_, mut writer) = session.split(io::empty(), stream);
+                first.write(&mut writer).unwrap();
+            });
+            greet(&listener.accept().unwrap().0, pairing).is_ok()
+        })
+    }
+
+    #[test]
+    fn remembers_a_viewer_only_after_it_is_ready() {
+        let scratch = Scratch::new("ready");
+        let mut pairing = scratch.pairing();
+        let host = *pairing.identity().public();
+        let viewer = Identity::generate().unwrap();
+        for (first, expected) in [(ViewerMessage::Pong, false), (ViewerMessage::Ready, true)] {
+            let code = pairing.code().unwrap().to_string();
+            let paired = greet_with(
+                &mut pairing,
+                |stream| pair(stream, &viewer, &code).unwrap().0,
+                &first,
+            );
+            assert_eq!(paired, expected);
+            assert_eq!(scratch.trusted().contains(viewer.public()), expected);
+        }
+        // The next time, a host that started again knows the viewer.
+        assert!(greet_with(
+            &mut scratch.pairing(),
+            |stream| resume(stream, &viewer, &host).unwrap(),
+            &ViewerMessage::Ready,
+        ));
+    }
 
     #[test]
     fn a_viewer_cannot_stretch_its_greeting() {

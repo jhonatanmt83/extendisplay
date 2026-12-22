@@ -5,6 +5,7 @@
 //!
 //! They travel through the encrypted connection of the `secure` module.
 
+pub mod discovery;
 pub mod secure;
 pub mod store;
 

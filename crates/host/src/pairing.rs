@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use protocol::secure::{Gatekeeper, Identity, PublicKey};
@@ -62,13 +61,6 @@ fn random_code() -> io::Result<String> {
     Ok(format!("{:06}", u64::from_ne_bytes(random) % 1_000_000))
 }
 
-pub fn is_local(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
-        IpAddr::V6(_) => false,
-    }
-}
-
 #[cfg(test)]
 pub mod tests {
     use std::path::PathBuf;
@@ -86,6 +78,11 @@ pub mod tests {
 
         pub fn pairing(&self) -> Pairing {
             Pairing::new(Store::open(&self.0).unwrap()).unwrap()
+        }
+
+        /// The viewers saved on disk.
+        pub fn trusted(&self) -> Vec<PublicKey> {
+            Store::open(&self.0).unwrap().trusted().to_vec()
         }
     }
 
@@ -125,19 +122,5 @@ pub mod tests {
         assert!(pairing.trusts(&[7; 32]));
         assert_ne!(pairing.code(), Some(used.as_str()));
         assert!(scratch.pairing().trusts(&[7; 32]));
-    }
-
-    #[test]
-    fn only_accepts_local_addresses() {
-        for (address, expected) in [
-            ("192.168.1.20", true),
-            ("10.0.0.5", true),
-            ("169.254.3.4", true),
-            ("127.0.0.1", true),
-            ("8.8.8.8", false),
-            ("::1", false),
-        ] {
-            assert_eq!(is_local(address.parse().unwrap()), expected, "{address}");
-        }
     }
 }

@@ -9,7 +9,7 @@ mod session;
 
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -19,8 +19,8 @@ use objc2::MainThreadMarker;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use pairing::Pairing;
-use protocol::DEFAULT_PORT;
 use protocol::store::Store;
+use protocol::{DEFAULT_PORT, discovery};
 use session::Display;
 use virtual_display_poc::displays::{active_displays, pump, wait_until};
 use virtual_display_poc::virtual_display::{Config, VirtualDisplay};
@@ -66,6 +66,12 @@ fn run() -> Result<(), String> {
     let home = std::env::home_dir().ok_or("no home folder")?;
     let store = Store::open(&home.join("Library/Application Support/Extendisplay"))
         .map_err(|e| format!("could not open the keys of this computer: {e}"))?;
+    let announcements = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT))
+        .and_then(|s| {
+            s.set_read_timeout(Some(Duration::from_millis(500)))
+                .map(|()| s)
+        })
+        .map_err(|e| format!("could not listen for viewers that search: {e}"))?;
     let pairing = Pairing::new(store).map_err(|e| format!("could not create a code: {e}"))?;
 
     let virtual_display = VirtualDisplay::create(&Config {
@@ -94,6 +100,22 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let announcer = {
+        let (stop, identity) = (Arc::clone(&stop), pairing.identity());
+        std::thread::spawn(move || {
+            let name = computer_name();
+            while !stop.load(Ordering::SeqCst) {
+                match discovery::answer_one(&announcements, &name, identity.public(), DEFAULT_PORT)
+                {
+                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
+                        eprintln!("could not answer a search: {e}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
     let server = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
@@ -110,7 +132,9 @@ fn run() -> Result<(), String> {
     while !stop.load(Ordering::SeqCst) && !server.is_finished() {
         pump();
     }
+    stop.store(true, Ordering::SeqCst);
     let result = server.join().map_err(|_| "the server crashed")?;
+    let _ = announcer.join();
     drop(window);
     result
 }
@@ -136,7 +160,7 @@ fn serve(
                 continue;
             }
         };
-        if !pairing::is_local(peer.ip()) {
+        if !discovery::is_local(peer.ip()) {
             eprintln!("refused a viewer outside the local network");
             continue;
         }
@@ -160,6 +184,18 @@ fn announce(pairing: &Pairing) {
         Some(code) => println!("code: {code}"),
         None => println!("too many wrong codes: only known viewers, until you start it again"),
     }
+}
+
+/// The name that the user gave to this Mac in System Settings.
+fn computer_name() -> String {
+    Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Mac".into())
 }
 
 /// Asks the system which address it would use to go out. Sends nothing.

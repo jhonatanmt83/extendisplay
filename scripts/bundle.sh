@@ -20,6 +20,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Lets your other computer find this Mac.</string>
 </dict></plist>
 PLIST
 scripts/sign.sh "$app"
