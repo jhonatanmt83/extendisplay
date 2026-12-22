@@ -138,6 +138,11 @@ pub fn run(
                             break "the viewer confirmed an unknown frame".to_string();
                         }
                     }
+                    Ok(ViewerMessage::Skipped { frame }) => {
+                        if !report.lock().unwrap().skipped(frame) {
+                            break "the viewer skipped an unknown frame".to_string();
+                        }
+                    }
                     Ok(ViewerMessage::Hello { .. }) => {
                         break "the viewer sent an unexpected message".to_string();
                     }
@@ -231,6 +236,7 @@ struct Report {
     since: Option<Instant>,
     /// Milliseconds from the capture until the viewer confirmed the frame.
     delays: Vec<f64>,
+    skipped: usize,
     bytes: usize,
 }
 
@@ -252,12 +258,20 @@ impl Report {
         true
     }
 
+    /// Returns false if the frame was not waiting for a confirmation.
+    fn skipped(&mut self, id: u32) -> bool {
+        let known = self.captured_at.remove(&id).is_some();
+        self.skipped += usize::from(known);
+        known
+    }
+
     /// Keeps the frames that still wait for their confirmation.
     fn take(&mut self) -> Report {
         Report {
             captured_at: HashMap::new(),
             since: self.since.replace(Instant::now()),
             delays: std::mem::take(&mut self.delays),
+            skipped: std::mem::take(&mut self.skipped),
             bytes: std::mem::take(&mut self.bytes),
         }
     }
@@ -275,8 +289,9 @@ impl fmt::Display for Report {
         let seconds = since.elapsed().as_secs_f64();
         writeln!(
             f,
-            "{:.1} fps, {:.1} Mbps, capture to confirmation: median {median:.1} ms, 95% under {p95:.1} ms",
+            "{:.1} fps, {} skipped, {:.1} Mbps, capture to confirmation: median {median:.1} ms, 95% under {p95:.1} ms",
             self.delays.len() as f64 / seconds,
+            self.skipped,
             self.bytes as f64 * 8.0 / seconds / 1e6,
         )
     }
@@ -302,5 +317,24 @@ mod tests {
         assert!(report.delays[0] >= 5.0);
         assert!(!report.presented(3));
         assert!(!report.presented(4));
+    }
+
+    #[test]
+    fn a_skipped_frame_does_not_count_as_shown() {
+        let mut report = Report::default();
+        report.sent(
+            1,
+            &EncodedFrame {
+                data: vec![0; 10],
+                keyframe: false,
+                encode_time: Duration::from_millis(5),
+            },
+        );
+        assert!(report.skipped(1));
+        assert!(!report.skipped(1));
+        assert!(!report.presented(1));
+        assert!(report.delays.is_empty());
+        assert_eq!(report.take().skipped, 1);
+        assert_eq!(report.skipped, 0);
     }
 }

@@ -7,7 +7,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 45800;
 
 /// Small, because the host reads the first one before it knows the peer.
@@ -22,6 +22,10 @@ pub enum ViewerMessage {
     },
     /// The frame was handed to the screen.
     Presented {
+        frame: u32,
+    },
+    /// The frame was decoded but not shown, because a newer one was waiting.
+    Skipped {
         frame: u32,
     },
 }
@@ -53,6 +57,7 @@ impl ViewerMessage {
                 send(out, 1, &[&version.to_be_bytes(), code.as_bytes()])
             }
             Self::Presented { frame } => send(out, 2, &[&frame.to_be_bytes()]),
+            Self::Skipped { frame } => send(out, 3, &[&frame.to_be_bytes()]),
         }
     }
 
@@ -66,6 +71,9 @@ impl ViewerMessage {
                     .map_err(|_| invalid("the code is not text"))?,
             },
             2 => Self::Presented {
+                frame: u32::from_be_bytes(fields.take()?),
+            },
+            3 => Self::Skipped {
                 frame: u32::from_be_bytes(fields.take()?),
             },
             _ => return Err(invalid("unknown message kind")),
@@ -180,6 +188,7 @@ mod tests {
                 code: "123456".into(),
             },
             ViewerMessage::Presented { frame: 70_000 },
+            ViewerMessage::Skipped { frame: 70_001 },
         ];
         let mut wire = Vec::new();
         for message in &messages {

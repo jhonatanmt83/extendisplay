@@ -40,7 +40,8 @@ impl Renderer {
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    // With two, showing a frame waits for the screen to refresh.
+                    BufferCount: 3,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     ..Default::default()
                 },
