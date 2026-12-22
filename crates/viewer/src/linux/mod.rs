@@ -2,6 +2,7 @@
 
 mod decoder;
 mod events;
+mod parameters;
 mod window;
 
 use std::net::Shutdown;
