@@ -12,8 +12,9 @@ use protocol::ViewerMessage;
 use super::Event;
 use super::decoder::Picture;
 use super::events::Reader;
+use super::layer::Layer;
 use crate::connection::Failure;
-use crate::input::Interpreter;
+use crate::input::{Input, Interpreter};
 use crate::layout::fit;
 
 /// Returns when the window closes, with what went wrong if the user did not close it.
@@ -117,32 +118,51 @@ fn texture(picture: Picture) -> gdk::MemoryTexture {
     )
 }
 
+/// Sends what the pen and the fingers do over the window, and closes it with Esc.
 fn listen(window: &gtk4::ApplicationWindow, source: (u32, u32), output: Sender<ViewerMessage>) {
-    let controller = gtk4::EventControllerLegacy::new();
-    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let state = RefCell::new((Reader::default(), Interpreter::default()));
+    let layer: Rc<RefCell<Option<Rc<Layer>>>> = Rc::default();
+    let turns = Rc::clone(&layer);
     let target = window.downgrade();
-    controller.connect_event(move |_, event| {
+    let send = Rc::new(move |event: &gdk::Event| {
         let Some(window) = target.upgrade() else {
-            return glib::Propagation::Proceed;
+            return;
         };
-        if let Some(key) = event.downcast_ref::<gdk::KeyEvent>() {
-            if event.event_type() == gdk::EventType::KeyPress && key.keyval() == gdk::Key::Escape {
-                window.close();
-            }
-            return glib::Propagation::Stop;
-        }
         let scale = window.surface().map_or(1.0, |surface| surface.scale());
         let pixels = |length: i32| (f64::from(length) * scale).round() as u32;
         let screen = (pixels(window.width()), pixels(window.height()));
         let image = fit(source, screen);
         let (reader, interpreter) = &mut *state.borrow_mut();
         for input in reader.read(event, scale) {
+            if let (Input::PenAway, Some(layer)) = (input, &*turns.borrow()) {
+                layer.take_turns();
+            }
             for message in interpreter.messages(input, image) {
                 // Fails only if the connection ended, and the video thread reports that.
                 let _ = output.send(message);
             }
         }
+    });
+
+    let over_layer = Rc::clone(&send);
+    window.connect_map(move |window| {
+        let over_layer = Rc::clone(&over_layer);
+        layer.replace(Layer::cover(window, move |event| over_layer(event)));
+    });
+    let controller = gtk4::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let target = window.downgrade();
+    controller.connect_event(move |_, event| {
+        if let Some(key) = event.downcast_ref::<gdk::KeyEvent>() {
+            if event.event_type() == gdk::EventType::KeyPress
+                && key.keyval() == gdk::Key::Escape
+                && let Some(window) = target.upgrade()
+            {
+                window.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        send(event);
         glib::Propagation::Proceed
     });
     window.add_controller(controller);
