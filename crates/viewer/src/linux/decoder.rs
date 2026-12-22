@@ -1,7 +1,8 @@
 //! H.264 decoder from GStreamer, on the graphics card if it can.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use gstreamer as gst;
@@ -13,20 +14,75 @@ use gstreamer_video::{VideoFrame, VideoInfo, video_frame};
 use super::parameters::add_room;
 use super::{Event, notify};
 use crate::connection::Failure;
-use crate::network::MAX_HELD_FRAMES;
 
 /// GStreamer carries this time through the decoder, which identifies each frame.
 const FRAME_DURATION: gst::ClockTime = gst::ClockTime::from_nseconds(16_666_667);
 
-const HARDWARE: &str = "vah264dec ! vapostproc";
-/// Slices, because decoding several frames at the same time delays them.
-const SOFTWARE: &str = "avdec_h264 thread-type=slice ! videoconvert";
+/// The graphics card, and the processor if the card cannot. The processor uses slices,
+/// because decoding several frames at the same time delays them.
+const METHODS: [&str; 2] = [
+    "vah264dec ! vapostproc",
+    "avdec_h264 thread-type=slice ! videoconvert",
+];
+
+/// Far more than any frame needs.
+const STALL_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct Decoder {
+    size: (u32, u32),
+    methods: &'static [&'static str],
+    events: Sender<Event>,
+    /// Starts with the first frame, because only decoding tells if a method works.
+    running: Option<Running>,
+}
+
+struct Running {
     pipeline: gst::Pipeline,
     source: AppSrc,
-    /// Frames inside the decoder.
-    held: Arc<AtomicU32>,
+    held: Arc<Mutex<Held>>,
+}
+
+/// Frames inside the decoder, and since when nothing comes out.
+#[derive(Default)]
+struct Held {
+    frames: u32,
+    since: Option<Instant>,
+}
+
+impl Held {
+    fn enter(&mut self, now: Instant) {
+        self.frames += 1;
+        self.since.get_or_insert(now);
+    }
+
+    fn leave(&mut self, now: Instant) {
+        self.frames = self.frames.saturating_sub(1);
+        self.since = (self.frames > 0).then_some(now);
+    }
+
+    /// Several frames can arrive together after a slow moment of the network, so only
+    /// the time tells that the decoder stopped.
+    fn is_stalled(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.duration_since(since) > STALL_LIMIT)
+    }
+}
+
+/// Who receives the pictures and failures of a pipeline.
+enum Destination {
+    /// Still proving that the method works.
+    Trial(mpsc::Sender<Event>),
+    Window(Sender<Event>),
+}
+
+impl Destination {
+    fn notify(&self, event: Event) {
+        match self {
+            // Nobody listens to a method that was already discarded.
+            Self::Trial(first) => drop(first.send(event)),
+            Self::Window(events) => notify(events, event),
+        }
+    }
 }
 
 /// Four bytes per pixel: blue, green, red and an unused one.
@@ -54,18 +110,64 @@ impl AsRef<[u8]> for Picture {
 
 impl Decoder {
     /// Sends every finished picture to `events`.
-    pub fn new((width, height): (u32, u32), events: Sender<Event>) -> Result<Self, Failure> {
+    pub fn new(size: (u32, u32), events: Sender<Event>) -> Result<Self, Failure> {
         gst::init()?;
-        let converted = if gst::ElementFactory::find("vah264dec").is_some() {
-            HARDWARE
-        } else if gst::ElementFactory::find("avdec_h264").is_some() {
-            eprintln!("The graphics card cannot decode H.264 here, so the processor will.");
-            SOFTWARE
-        } else {
-            return Err("no H.264 decoder: install gstreamer1.0-plugins-bad".into());
-        };
+        Ok(Self {
+            size,
+            methods: &METHODS,
+            events,
+            running: None,
+        })
+    }
+
+    /// The first frame waits for its picture, the others do not.
+    pub fn decode(&mut self, frame: u32, data: Vec<u8>) -> Result<(), Failure> {
+        let data = add_room(data);
+        match &self.running {
+            Some(running) => running.decode(frame, data),
+            None => {
+                self.running = Some(self.start(frame, &data)?);
+                Ok(())
+            }
+        }
+    }
+
+    /// Fails if the decoder stopped giving pictures.
+    pub fn check(&self) -> Result<(), Failure> {
+        match &self.running {
+            Some(running) if running.held.lock().unwrap().is_stalled(Instant::now()) => {
+                Err("the decoder stopped".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn start(&self, frame: u32, data: &[u8]) -> Result<Running, Failure> {
+        let mut failures = Vec::new();
+        for method in self.methods {
+            match Running::start(method, self.size, &self.events, frame, data) {
+                Ok(running) => return Ok(running),
+                Err(failure) => {
+                    eprintln!("Cannot decode with {method}: {failure}");
+                    failures.push(failure.to_string());
+                }
+            }
+        }
+        Err(format!("could not decode the image: {}", failures.join("; ")).into())
+    }
+}
+
+impl Running {
+    /// Returns once the first picture came out and is on its way to `events`.
+    fn start(
+        method: &str,
+        (width, height): (u32, u32),
+        events: &Sender<Event>,
+        frame: u32,
+        data: &[u8],
+    ) -> Result<Self, Failure> {
         let pipeline = gst::parse::launch(&format!(
-            "appsrc name=source is-live=true format=time max-bytes=0 ! h264parse ! {converted} \
+            "appsrc name=source is-live=true format=time max-bytes=0 ! h264parse ! {method} \
              ! video/x-raw,format=BGRx ! appsink name=pictures sync=false"
         ))?
         .downcast::<gst::Pipeline>()
@@ -82,42 +184,60 @@ impl Decoder {
                 .build(),
         ));
 
-        let held = Arc::new(AtomicU32::new(0));
-        let (left, pictures) = (Arc::clone(&held), events.clone());
+        let (trial, first) = mpsc::channel();
+        let destination = Arc::new(Mutex::new(Destination::Trial(trial)));
+        let held = Arc::new(Mutex::new(Held::default()));
+        let (left, pictures) = (Arc::clone(&held), Arc::clone(&destination));
         element::<AppSink>(&pipeline, "pictures")?.set_callbacks(
             AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let picture = to_picture(&sample).ok_or(gst::FlowError::Error)?;
-                    left.fetch_sub(1, Ordering::SeqCst);
-                    notify(&pictures, Event::Picture(Box::new(picture)));
+                    left.lock().unwrap().leave(Instant::now());
+                    let event = Event::Picture(Box::new(picture));
+                    pictures.lock().unwrap().notify(event);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
         let bus = pipeline.bus().expect("every pipeline has one");
+        let failures = Arc::clone(&destination);
         bus.set_sync_handler(move |_, message| {
             if let gst::MessageView::Error(error) = message.view() {
                 let failure = format!("could not decode the image: {}", error.error());
-                notify(&events, Event::Failed(failure.into()));
+                failures
+                    .lock()
+                    .unwrap()
+                    .notify(Event::Failed(failure.into()));
             }
             gst::BusSyncReply::Drop
         });
-        let decoder = Self {
+
+        // From here on, every way out stops the pipeline.
+        let running = Self {
             pipeline,
             source,
             held,
         };
-        decoder.pipeline.set_state(gst::State::Playing)?;
-        Ok(decoder)
+        running.pipeline.set_state(gst::State::Playing)?;
+        running.decode(frame, data.to_vec())?;
+        match first.recv_timeout(STALL_LIMIT) {
+            Ok(Event::Failed(failure)) => return Err(failure),
+            Ok(picture) => notify(events, picture),
+            Err(RecvTimeoutError::Timeout) => return Err("no picture came out".into()),
+            Err(RecvTimeoutError::Disconnected) => return Err("the pipeline ended".into()),
+        }
+        *destination.lock().unwrap() = Destination::Window(events.clone());
+        // Something could fail between the picture and the change of destination.
+        for event in first.try_iter() {
+            notify(events, event);
+        }
+        Ok(running)
     }
 
-    pub fn decode(&self, frame: u32, data: Vec<u8>) -> Result<(), Failure> {
-        let held = self.held.fetch_add(1, Ordering::SeqCst);
-        if held > MAX_HELD_FRAMES {
-            return Err(format!("the decoder is holding {held} frames").into());
-        }
-        let mut buffer = gst::Buffer::from_mut_slice(add_room(data));
+    fn decode(&self, frame: u32, data: Vec<u8>) -> Result<(), Failure> {
+        self.held.lock().unwrap().enter(Instant::now());
+        let mut buffer = gst::Buffer::from_mut_slice(data);
         let details = buffer.get_mut().expect("nobody else has it yet");
         details.set_pts(FRAME_DURATION * u64::from(frame));
         details.set_duration(FRAME_DURATION);
@@ -126,7 +246,7 @@ impl Decoder {
     }
 }
 
-impl Drop for Decoder {
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
@@ -150,11 +270,83 @@ fn to_picture(sample: &gst::Sample) -> Option<Picture> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
 
     const DELIMITER: [u8; 5] = [0, 0, 0, 1, 9];
+    /// One blue picture of 320x192.
+    const KEYFRAME: &[u8] = include_bytes!("keyframe.h264");
+    const SOFTWARE: &str = METHODS[1];
+
+    /// Decodes one frame and returns what the window receives.
+    fn try_methods(methods: &'static [&'static str]) -> (Result<(), Failure>, Vec<Event>) {
+        let (events, inbox) = async_channel::unbounded();
+        let mut decoder = Decoder::new((320, 192), events).unwrap();
+        decoder.methods = methods;
+        let result = decoder.decode(7, KEYFRAME.to_vec());
+        drop(decoder);
+        (
+            result,
+            std::iter::from_fn(|| inbox.try_recv().ok()).collect(),
+        )
+    }
+
+    fn assert_one_picture((result, events): (Result<(), Failure>, Vec<Event>)) {
+        result.unwrap();
+        let [Event::Picture(picture)] = &events[..] else {
+            panic!("expected one picture and nothing else");
+        };
+        assert_eq!((picture.frame, picture.size()), (7, (320, 192)));
+    }
+
+    #[test]
+    fn the_processor_decodes_if_the_card_has_no_decoder() {
+        assert_one_picture(try_methods(&["missing_decoder", SOFTWARE]));
+    }
+
+    #[test]
+    fn the_processor_decodes_if_the_card_fails_while_decoding() {
+        assert_one_picture(try_methods(&[
+            "identity error-after=1 ! avdec_h264 ! videoconvert",
+            SOFTWARE,
+        ]));
+    }
+
+    #[test]
+    fn the_processor_decodes_if_the_card_gives_no_picture() {
+        assert_one_picture(try_methods(&[
+            "identity drop-probability=1 ! avdec_h264 ! videoconvert",
+            SOFTWARE,
+        ]));
+    }
+
+    #[test]
+    fn fails_once_if_nothing_can_decode() {
+        let (result, events) = try_methods(&["missing_decoder", "another_missing_decoder"]);
+        let failure = result.unwrap_err().to_string();
+        assert!(failure.contains("missing_decoder") && failure.contains("another_missing"));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn only_a_long_wait_with_frames_inside_is_a_stall() {
+        let start = Instant::now();
+        let later = start + STALL_LIMIT + Duration::from_millis(1);
+        let mut held = Held::default();
+        assert!(!held.is_stalled(later), "nothing to wait for");
+
+        for _ in 0..4 {
+            held.enter(start);
+        }
+        assert!(!held.is_stalled(start), "a burst is normal");
+        assert!(held.is_stalled(later));
+
+        held.leave(later);
+        assert!(!held.is_stalled(later), "pictures come out again");
+        for _ in 0..3 {
+            held.leave(later);
+        }
+        assert!(!held.is_stalled(later + STALL_LIMIT * 2), "all came out");
+    }
 
     /// A decoder that waits for the next frame would add 17 ms to everything.
     #[test]
@@ -167,7 +359,7 @@ mod tests {
         starts.push(data.len());
 
         let (events, inbox) = async_channel::unbounded();
-        let decoder = Decoder::new((1920, 1080), events).unwrap();
+        let mut decoder = Decoder::new((1920, 1080), events).unwrap();
         let mut times = Vec::new();
         for (frame, part) in (0..).zip(starts.windows(2)) {
             let start = Instant::now();

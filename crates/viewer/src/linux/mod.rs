@@ -36,12 +36,12 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     gtk4::init()?;
     let output = send(output, stream.try_clone()?);
     let (events, inbox) = async_channel::unbounded();
-    let decoder = Decoder::new(size, events.clone())?;
+    let mut decoder = Decoder::new(size, events.clone())?;
     let video = {
         let output = output.clone();
         std::thread::spawn(move || {
             // Closing the window interrupts this too, when nobody reads the event.
-            if let Err(failure) = play(input, &decoder, &output) {
+            if let Err(failure) = play(input, &mut decoder, &output) {
                 notify(&events, Event::Failed(failure));
             }
         })
@@ -54,7 +54,7 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
 
 fn play(
     mut input: connection::Input,
-    decoder: &Decoder,
+    decoder: &mut Decoder,
     output: &Sender<ViewerMessage>,
 ) -> Result<(), Failure> {
     loop {
@@ -62,7 +62,11 @@ fn play(
             .map_err(|e| format!("the connection with the Mac ended: {e}"))?;
         match message {
             HostMessage::Frame { id, data } => decoder.decode(id, data)?,
-            HostMessage::Ping => confirm(output, ViewerMessage::Pong)?,
+            HostMessage::Ping => {
+                // The host stops sending frames when none comes out, but not this.
+                decoder.check()?;
+                confirm(output, ViewerMessage::Pong)?;
+            }
             _ => return Err("the Mac sent an unexpected message".into()),
         }
     }
