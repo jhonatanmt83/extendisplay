@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds "Extendisplay Pen Test.app", so the input permission belongs to this app only.
-# The ad-hoc signature changes with the code: after a code change, macOS may ask again.
+# Signed by scripts/sign.sh, which keeps the permission across builds.
 set -eu
 cd "$(dirname "$0")/../.."
 cargo build -p pen-injection-poc
@@ -19,5 +19,5 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$app"
+scripts/sign.sh "$app"
 echo "$app"

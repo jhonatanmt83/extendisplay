@@ -1,0 +1,23 @@
+#!/bin/sh
+# Builds "Extendisplay Capture Test.app", so the screen permission belongs to this app only.
+# Signed by scripts/sign.sh, which keeps the permission across builds.
+set -eu
+cd "$(dirname "$0")/../.."
+cargo build -p capture-poc
+app="target/Extendisplay Capture Test.app"
+mkdir -p "$app/Contents/MacOS"
+cp target/debug/capture-poc "$app/Contents/MacOS/"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>capture-poc</string>
+<key>CFBundleIdentifier</key><string>dev.extendisplay.capture-poc</string>
+<key>CFBundleName</key><string>Extendisplay Capture Test</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+scripts/sign.sh "$app"
+echo "$app"
