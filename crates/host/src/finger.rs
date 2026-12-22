@@ -63,6 +63,7 @@ impl Tracker {
     pub fn scroll(&mut self, at: CGPoint) -> Vec<Step> {
         let Some((last, left)) = self.scroll else {
             let mut steps = self.end();
+            self.click = None;
             self.scroll = Some((at, (0.0, 0.0)));
             steps.push(Step::Move(at));
             return steps;
@@ -150,5 +151,16 @@ mod tests {
         tracker.finger(a, true, now);
         let steps = tracker.scroll(at(5.0, 5.0));
         assert!(matches!(steps[..], [Release(..), Move(_)]), "{steps:?}");
+    }
+
+    #[test]
+    fn a_scroll_between_two_taps_prevents_the_double_click() {
+        let (mut tracker, now) = (Tracker::default(), Instant::now());
+        let a = at(1.0, 1.0);
+        tracker.finger(a, true, now);
+        tracker.finger(a, false, now);
+        tracker.scroll(a);
+        tracker.end();
+        assert_eq!(tracker.finger(a, true, now), [Move(a), Press(a, 1)]);
     }
 }

@@ -229,4 +229,50 @@ mod tests {
         assert_eq!(touch.pen(true), []);
         assert_eq!(touch.finger(1, (0, 0), false), []);
     }
+
+    #[test]
+    fn any_sequence_releases_everything() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut random = |limit| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % limit
+        };
+        for _ in 0..2000 {
+            let mut touch = Touch::default();
+            let (mut pressed, mut scrolling, mut near) = (false, false, false);
+            for i in 0..34 {
+                let id = random(4) as u32;
+                let point = (random(60) as i32, random(60) as i32);
+                let gestures = match random(6) {
+                    // In the end, lifts every finger.
+                    _ if i >= 30 => touch.finger(i - 30, point, false),
+                    0 => {
+                        near = random(2) == 0;
+                        touch.pen(near)
+                    }
+                    1 => touch.cancel(id),
+                    2 => touch.finger(id, point, false),
+                    _ => touch.finger(id, point, true),
+                };
+                for gesture in gestures {
+                    match gesture {
+                        Press(_) => {
+                            assert!(!near && !pressed && !scrolling);
+                            pressed = true;
+                        }
+                        Drag(_) => assert!(!near && pressed),
+                        Lift(_) => assert!(std::mem::take(&mut pressed)),
+                        Scroll(_) => {
+                            assert!(!near && !pressed);
+                            scrolling = true;
+                        }
+                        ScrollEnd => assert!(std::mem::take(&mut scrolling)),
+                    }
+                }
+            }
+            assert!(!pressed && !scrolling && touch.state == State::Idle);
+        }
+    }
 }
