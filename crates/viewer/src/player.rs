@@ -1,11 +1,10 @@
 //! Shows the display of a connected host until the window closes.
 
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Sender, TryRecvError};
 
-use protocol::secure::SecureWriter;
 use protocol::{HostMessage, ViewerMessage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -16,15 +15,12 @@ use windows::Win32::System::Power::{
 use crate::connection::{self, Connection, Failure};
 use crate::decoder::{Decoder, Picture};
 use crate::gpu::Gpu;
-use crate::layout::{Rect, fit, locate};
+use crate::input::Interpreter;
+use crate::layout::fit;
+use crate::network::{MAX_HELD_FRAMES, confirm, receive, send};
 use crate::pacing;
-use crate::pen::translate;
 use crate::renderer::Renderer;
-use crate::touch::{Gesture, Touch};
-use crate::window::{Closer, Input, Window};
-
-/// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
-const MAX_HELD_FRAMES: u32 = 3;
+use crate::window::{Closer, Window};
 
 pub fn run(connection: Connection) -> Result<(), Failure> {
     let Connection {
@@ -51,26 +47,9 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
     let image = fit(size, screen);
-    let mut touch = Touch::default();
+    let mut interpreter = Interpreter::default();
     window.run(move |input| {
-        let gestures = match input {
-            Input::Pen(_) => touch.pen(true),
-            Input::PenAway => touch.pen(false),
-            Input::Finger {
-                id,
-                point,
-                touching,
-            } => touch.finger(id, point, touching),
-            Input::FingerCancelled(id) => touch.cancel(id),
-        };
-        // First ends what the fingers were doing, then moves the pen.
-        let fingers = gestures.into_iter().map(|gesture| message(gesture, image));
-        let pen = match input {
-            Input::Pen(reading) => Some(ViewerMessage::Pen(translate(&reading, image))),
-            Input::PenAway => Some(ViewerMessage::PenAway),
-            Input::Finger { .. } | Input::FingerCancelled(_) => None,
-        };
-        for message in fingers.chain(pen) {
+        for message in interpreter.messages(input, image) {
             // Fails only if the connection ended, and the video thread reports that.
             let _ = commands.send(message);
         }
@@ -79,54 +58,6 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     closing.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     video.join().map_err(|_| "the video thread crashed")?
-}
-
-fn message(gesture: Gesture, image: Rect) -> ViewerMessage {
-    let finger = |point, touching| {
-        let (x, y) = locate(image, point);
-        ViewerMessage::Finger { x, y, touching }
-    };
-    match gesture {
-        Gesture::Press(point) | Gesture::Drag(point) => finger(point, true),
-        Gesture::Lift(point) => finger(point, false),
-        Gesture::Scroll(point) => {
-            let (x, y) = locate(image, point);
-            ViewerMessage::Scroll { x, y }
-        }
-        Gesture::ScrollEnd => ViewerMessage::ScrollEnd,
-    }
-}
-
-/// Sends on its own thread, so a slow network freezes neither the window nor the video.
-fn send(mut output: SecureWriter<TcpStream>, stream: TcpStream) -> Sender<ViewerMessage> {
-    let (messages, outbox) = mpsc::channel::<ViewerMessage>();
-    std::thread::spawn(move || {
-        for message in outbox {
-            if message.write(&mut output).is_err() {
-                // Ends the reading side too.
-                let _ = stream.shutdown(Shutdown::Both);
-                break;
-            }
-        }
-    });
-    messages
-}
-
-/// Receives on its own thread, so the video thread knows if newer messages are waiting.
-/// The host limits how many can wait here.
-fn receive(mut input: connection::Input) -> Receiver<Result<HostMessage, String>> {
-    let (messages, inbox) = mpsc::channel();
-    std::thread::spawn(move || {
-        loop {
-            let message = HostMessage::read(&mut input)
-                .map_err(|e| format!("the connection with the Mac ended: {e}"));
-            let ended = message.is_err();
-            if messages.send(message).is_err() || ended {
-                break;
-            }
-        }
-    });
-    inbox
 }
 
 fn play(
@@ -197,12 +128,6 @@ fn play(
             return Err(format!("the decoder is holding {held} frames").into());
         }
     }
-}
-
-fn confirm(output: &Sender<ViewerMessage>, message: ViewerMessage) -> Result<(), Failure> {
-    // The sending thread only stops when it can no longer write.
-    let ended = |_| "the connection with the Mac ended".into();
-    output.send(message).map_err(ended)
 }
 
 fn step(action: &'static str) -> impl Fn(windows::core::Error) -> Failure {

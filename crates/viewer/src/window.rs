@@ -14,22 +14,11 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Result, w};
 
+use crate::input::Input;
 use crate::pen::Reading;
 
 /// Windows can group more samples than these, but never does at this rate.
 const MAX_GROUPED: usize = 64;
-
-#[derive(Clone, Copy)]
-pub enum Input {
-    Pen(Reading),
-    PenAway,
-    Finger {
-        id: u32,
-        point: (i32, i32),
-        touching: bool,
-    },
-    FingerCancelled(u32),
-}
 
 type InputHandler = Box<dyn FnMut(Input)>;
 
