@@ -9,17 +9,21 @@ mod finder;
 #[cfg(windows)]
 mod gpu;
 mod home;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
+mod input;
+#[cfg(any(windows, target_os = "linux", test))]
 mod layout;
+#[cfg(any(windows, target_os = "linux"))]
+mod network;
 #[cfg(any(windows, test))]
 mod pacing;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod pen;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]
 mod renderer;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod touch;
 #[cfg(windows)]
 mod window;
