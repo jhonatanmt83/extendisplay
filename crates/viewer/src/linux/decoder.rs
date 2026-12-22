@@ -10,6 +10,7 @@ use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_video::prelude::*;
 use gstreamer_video::{VideoFrame, VideoInfo, video_frame};
 
+use super::parameters::add_room;
 use super::{Event, notify};
 use crate::connection::Failure;
 use crate::network::MAX_HELD_FRAMES;
@@ -116,7 +117,7 @@ impl Decoder {
         if held > MAX_HELD_FRAMES {
             return Err(format!("the decoder is holding {held} frames").into());
         }
-        let mut buffer = gst::Buffer::from_mut_slice(data);
+        let mut buffer = gst::Buffer::from_mut_slice(add_room(data));
         let details = buffer.get_mut().expect("nobody else has it yet");
         details.set_pts(FRAME_DURATION * u64::from(frame));
         details.set_duration(FRAME_DURATION);
