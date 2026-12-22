@@ -1,11 +1,14 @@
 //! Extends the Mac's desktop to a viewer on the local network.
 //!
-//! Usage: `host [--pattern]`. Run it through `run.sh`, so macOS grants its
-//! permissions to this app only and not to the terminal.
+//! `scripts/install.sh` installs it as an app. While developing, use `run.sh`, so
+//! macOS grants its permissions to this app only and not to the terminal.
+//! With `--pattern`, it covers the display with a moving test pattern.
 
 mod gate;
+mod menu;
 mod pairing;
 mod session;
+mod status;
 
 use std::io;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
@@ -15,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use capture_poc::test_pattern;
+use menu::MenuBar;
 use objc2::MainThreadMarker;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
@@ -22,7 +26,8 @@ use pairing::Pairing;
 use protocol::store::Store;
 use protocol::{DEFAULT_PORT, discovery};
 use session::Display;
-use virtual_display_poc::displays::{active_displays, pump, wait_until};
+use status::{SharedStatus, Status};
+use virtual_display_poc::displays::{active_displays, wait_until};
 use virtual_display_poc::virtual_display::{Config, VirtualDisplay};
 
 const WIDTH: u32 = 1920;
@@ -34,6 +39,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
+            if let Some(main) = MainThreadMarker::new() {
+                menu::show_error(main, &message);
+            }
             ExitCode::FAILURE
         }
     }
@@ -49,8 +57,8 @@ fn run() -> Result<(), String> {
     if !CGPreflightScreenCaptureAccess() {
         CGRequestScreenCaptureAccess();
         return Err(
-            "permission missing: enable Extendisplay in System Settings > Privacy & Security > \
-             Screen & System Audio Recording, then run it again"
+            "Permission missing. Enable Extendisplay in System Settings > Privacy & Security > \
+             Screen & System Audio Recording, then open it again."
                 .into(),
         );
     }
@@ -60,8 +68,11 @@ fn run() -> Result<(), String> {
     let flag = Arc::clone(&stop);
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst)).map_err(|e| e.to_string())?;
 
-    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT))
-        .map_err(|e| format!("could not listen on port {DEFAULT_PORT}: {e}"))?;
+    let listener =
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)).map_err(|e| match e.kind() {
+            io::ErrorKind::AddrInUse => "Extendisplay is already open.".into(),
+            _ => format!("could not listen on port {DEFAULT_PORT}: {e}"),
+        })?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let home = std::env::home_dir().ok_or("no home folder")?;
     let store = Store::open(&home.join("Library/Application Support/Extendisplay"))
@@ -116,8 +127,9 @@ fn run() -> Result<(), String> {
             }
         })
     };
+    let status = Arc::new(SharedStatus::default());
     let server = {
-        let stop = Arc::clone(&stop);
+        let (stop, status) = (Arc::clone(&stop), Arc::clone(&status));
         std::thread::spawn(move || {
             let display = Display {
                 id,
@@ -125,12 +137,16 @@ fn run() -> Result<(), String> {
                 height: HEIGHT,
                 fps: FPS,
             };
-            serve(&listener, &display, pairing, &stop)
+            serve(&listener, &display, pairing, &status, &stop)
         })
     };
+    let mut menu = MenuBar::new(main);
     // The main thread keeps servicing macOS while the server works.
     while !stop.load(Ordering::SeqCst) && !server.is_finished() {
-        pump();
+        menu.show(&status.lock().unwrap().clone());
+        if !menu.attend() {
+            break;
+        }
     }
     stop.store(true, Ordering::SeqCst);
     let result = server.join().map_err(|_| "the server crashed")?;
@@ -143,9 +159,10 @@ fn serve(
     listener: &TcpListener,
     display: &Display,
     mut pairing: Pairing,
+    status: &SharedStatus,
     stop: &AtomicBool,
 ) -> Result<(), String> {
-    announce(&pairing);
+    announce(&pairing, status);
     while !stop.load(Ordering::SeqCst) {
         let (stream, peer) = match listener.accept() {
             Ok(connection) => connection,
@@ -165,21 +182,26 @@ fn serve(
             continue;
         }
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-        match session::run(&stream, display, &mut pairing, stop) {
+        match session::run(&stream, display, &mut pairing, status, stop) {
             Ok(reason) => println!("session ended: {reason}"),
             Err(reason) => eprintln!("session failed: {reason}"),
         }
         if !stop.load(Ordering::SeqCst) {
-            announce(&pairing);
+            announce(&pairing, status);
         }
     }
     Ok(())
 }
 
-fn announce(pairing: &Pairing) {
-    let address = local_address().map_or("unknown".into(), |ip| ip.to_string());
+fn announce(pairing: &Pairing, status: &SharedStatus) {
+    let address = local_address().ok().map(|ip| ip.to_string());
     println!("waiting for a viewer");
-    println!("address: {address}");
+    println!("address: {}", address.as_deref().unwrap_or("unknown"));
+    *status.lock().unwrap() = Status {
+        connected: false,
+        address,
+        code: pairing.code().map(String::from),
+    };
     match pairing.code() {
         Some(code) => println!("code: {code}"),
         None => println!("too many wrong codes: only known viewers, until you start it again"),
@@ -232,7 +254,15 @@ mod tests {
                 height: HEIGHT,
                 fps: FPS,
             };
-            std::thread::spawn(move || serve(&listener, &display, pairing, &stop))
+            std::thread::spawn(move || {
+                serve(
+                    &listener,
+                    &display,
+                    pairing,
+                    &SharedStatus::default(),
+                    &stop,
+                )
+            })
         };
         let viewer = Identity::generate().unwrap();
         let attempt = |code: &str| {

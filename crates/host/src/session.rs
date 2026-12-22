@@ -20,6 +20,7 @@ use protocol::{HostMessage, PING_INTERVAL, SILENCE_LIMIT, ViewerMessage};
 
 use crate::gate::Gate;
 use crate::pairing::Pairing;
+use crate::status::SharedStatus;
 
 const MAX_FRAMES_IN_FLIGHT: usize = 4;
 const BITS_PER_SECOND: i32 = 20_000_000;
@@ -52,6 +53,7 @@ pub fn run(
     stream: &TcpStream,
     display: &Display,
     pairing: &mut Pairing,
+    status: &SharedStatus,
     stop: &AtomicBool,
 ) -> Result<String, String> {
     stream.set_nodelay(true).map_err(network)?;
@@ -66,6 +68,7 @@ pub fn run(
     .write(&mut writer)
     .map_err(network)?;
     println!("viewer connected");
+    status.lock().unwrap().connected = true;
 
     let source =
         capture::find_display(display.id)?.ok_or("ScreenCaptureKit does not list the display")?;
