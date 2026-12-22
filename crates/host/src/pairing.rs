@@ -43,7 +43,7 @@ impl Pairing {
         accepted
     }
 
-    /// After too many wrong codes, only a new pairing can accept a viewer.
+    /// After too many wrong codes, the user must start the host again.
     pub fn exhausted(&self) -> bool {
         self.attempts_left == 0
     }

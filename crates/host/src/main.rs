@@ -134,8 +134,8 @@ fn serve(
             Err(reason) => eprintln!("session failed: {reason}"),
         }
         if pairing.exhausted() {
-            println!("too many wrong codes, the old code no longer works");
-            pairing = Pairing::new().map_err(|e| format!("could not create a code: {e}"))?;
+            // A new code would give whoever is guessing five more attempts, without end.
+            return Err("too many wrong codes, run it again to get a new one".into());
         }
         if !stop.load(Ordering::SeqCst) {
             announce(&pairing);
@@ -156,4 +156,50 @@ fn local_address() -> io::Result<std::net::IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
     Ok(socket.local_addr()?.ip())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    use protocol::{HostMessage, Rejection, VERSION, ViewerMessage};
+
+    use super::*;
+
+    #[test]
+    fn stops_accepting_after_too_many_wrong_codes() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = Arc::clone(&stop);
+            // A rejected viewer never reaches the display, so it does not have to exist.
+            let display = Display {
+                id: 0,
+                width: WIDTH,
+                height: HEIGHT,
+                fps: FPS,
+            };
+            std::thread::spawn(move || serve(&listener, &display, Pairing::new().unwrap(), &stop))
+        };
+        for _ in 0..5 {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let hello = ViewerMessage::Hello {
+                version: VERSION,
+                code: "wrong".into(),
+            };
+            hello.write(&mut stream).unwrap();
+            let answer = HostMessage::read(&mut stream).unwrap();
+            assert_eq!(answer, HostMessage::Rejected(Rejection::Code));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !server.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stopped_by_itself = server.is_finished();
+        stop.store(true, Ordering::SeqCst);
+        assert!(server.join().unwrap().is_err() && stopped_by_itself);
+    }
 }
