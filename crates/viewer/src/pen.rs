@@ -1,4 +1,4 @@
-//! Translates the pen of Windows into the one of the protocol.
+//! Translates the pen of the laptop into the one of the protocol.
 
 use protocol::Pen;
 
@@ -6,7 +6,7 @@ use crate::layout::{Rect, locate};
 
 const WINDOWS_FULL_PRESSURE: u32 = 1024;
 
-/// A pen sample as Windows reports it.
+/// A pen sample as Windows reports it. Linux converts its own to this.
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     /// Pixels of the screen.

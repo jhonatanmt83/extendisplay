@@ -100,5 +100,8 @@ mod tests {
             interpreter.messages(Input::PenAway, image),
             [ViewerMessage::PenAway]
         );
+        // It was already lifted.
+        let cancelled = Input::FingerCancelled(1);
+        assert!(interpreter.messages(cancelled, image).is_empty());
     }
 }

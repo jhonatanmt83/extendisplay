@@ -146,3 +146,57 @@ fn to_picture(sample: &gst::Sample) -> Option<Picture> {
     let pixels = VideoFrame::from_buffer_readable(buffer, &info).ok()?;
     Some(Picture { frame, pixels })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const DELIMITER: [u8; 5] = [0, 0, 0, 1, 9];
+
+    /// A decoder that waits for the next frame would add 17 ms to everything.
+    #[test]
+    #[ignore = "needs a 1920x1080 stream with delimiters in EXTENDISPLAY_STREAM"]
+    fn returns_each_frame_before_the_next_one() {
+        let data = std::fs::read(std::env::var_os("EXTENDISPLAY_STREAM").unwrap()).unwrap();
+        let mut starts: Vec<_> = (0..data.len())
+            .filter(|&at| data[at..].starts_with(&DELIMITER))
+            .collect();
+        starts.push(data.len());
+
+        let (events, inbox) = async_channel::unbounded();
+        let decoder = Decoder::new((1920, 1080), events).unwrap();
+        let mut times = Vec::new();
+        for (frame, part) in (0..).zip(starts.windows(2)) {
+            let start = Instant::now();
+            decoder
+                .decode(frame, data[part[0]..part[1]].to_vec())
+                .unwrap();
+            let event = loop {
+                if let Ok(event) = inbox.try_recv() {
+                    break event;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "frame {frame} did not come out"
+                );
+                std::thread::sleep(Duration::from_micros(100));
+            };
+            match event {
+                Event::Picture(picture) => {
+                    assert_eq!((picture.frame, picture.size()), (frame, (1920, 1080)));
+                }
+                Event::Failed(failure) => panic!("{failure}"),
+            }
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!(
+            "{} frames, p50 {:?}, p95 {:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+    }
+}

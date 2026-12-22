@@ -69,6 +69,8 @@ fn choose(message: Option<String>) -> eframe::Result<Option<Connection>> {
     let options = eframe::NativeOptions {
         run_and_return: true,
         viewport: ViewportBuilder::default()
+            // Linux finds the icon with it.
+            .with_app_id("extendisplay")
             .with_inner_size([560.0, 480.0])
             .with_min_inner_size([420.0, 360.0]),
         ..Default::default()
