@@ -24,6 +24,10 @@ struct Tracker {
 
 impl Tracker {
     fn moved(&mut self, pen: Pen, display: CGRect) -> Vec<Step> {
+        // macOS gives an empty rectangle for a display that no longer exists.
+        if display.size.width < 1.0 || display.size.height < 1.0 {
+            return self.away();
+        }
         let sample = sample(pen, display);
         let hover = Sample {
             pressure: 0.0,
@@ -219,5 +223,53 @@ mod tests {
             panic!("not a point");
         };
         assert_eq!((sample.pressure, sample.tilt), (1.0, (0.5, -1.0)));
+    }
+
+    #[test]
+    fn a_display_that_disappears_lifts_the_pen() {
+        let mut tracker = Tracker::default();
+        tracker.moved(pen(true), DISPLAY);
+        let gone = CGRect::default();
+        assert_eq!(phases(&tracker.moved(pen(true), gone)), ["up", "leave"]);
+        assert_eq!(phases(&tracker.moved(pen(true), gone)), [""; 0]);
+    }
+
+    #[test]
+    fn any_sequence_ends_with_the_pen_lifted() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut random = |limit| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % limit
+        };
+        for _ in 0..2000 {
+            let mut tracker = Tracker::default();
+            let (mut near, mut down) = (false, false);
+            let length = random(12);
+            for i in 0..=length {
+                let steps = if i == length || random(4) == 0 {
+                    tracker.away()
+                } else {
+                    tracker.moved(pen(random(2) == 0), DISPLAY)
+                };
+                for step in phases(&steps) {
+                    let valid = match step {
+                        "enter" => !near,
+                        "drag" | "up" => near && down,
+                        _ => near && !down,
+                    };
+                    assert!(valid, "{step} with near {near} and down {down}");
+                    match step {
+                        "enter" => near = true,
+                        "leave" => near = false,
+                        "down" => down = true,
+                        "up" => down = false,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(!near && !down);
+        }
     }
 }
