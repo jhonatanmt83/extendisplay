@@ -189,7 +189,7 @@ pub fn accept(
     }
     if opening[4..6] != VERSION.to_be_bytes() {
         // Closing with this unread would discard the refusal on its way.
-        receive(stream)?;
+        let _ = receive(stream);
         return Err(refuse(stream, Refusal::Version));
     }
     match opening[6] {
@@ -588,15 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn another_version_is_refused() {
+    fn another_version_is_refused_even_if_it_says_nothing_else() {
         let host = Identity::generate().unwrap();
         let (accepted, answer) = connect(&host, &mut door(None, &[]), |stream| {
             let mut opening = opening(RESUME);
             opening[5] ^= 1;
             stream.write_all(&opening).unwrap();
-            send(stream, &[0; 96]).unwrap();
-            // The host has already closed its side.
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
             receive_answer(stream)
         });
         assert!(matches!(accepted, Err(Error::Refused(Refusal::Version))));

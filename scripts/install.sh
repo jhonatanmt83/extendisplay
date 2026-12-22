@@ -8,6 +8,9 @@ if pgrep -f "Extendisplay.app/Contents/MacOS/host" >/dev/null; then
     exit 1
 fi
 scripts/bundle.sh host Extendisplay >/dev/null
+# Keeps the installed app until the new copy is complete.
+rm -rf "$target.new"
+ditto target/Extendisplay.app "$target.new"
 rm -rf "$target"
-ditto target/Extendisplay.app "$target"
+mv "$target.new" "$target"
 echo "$target"

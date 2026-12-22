@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSApplication, NSApplicationActivationPolicy, NSEventMask, NSImage, NSMenu,
@@ -86,6 +86,11 @@ impl MenuBar {
     /// Attends to the user for up to a quarter of a second.
     /// Returns false when they chose to quit.
     pub fn attend(&self) -> bool {
+        // AppKit only frees its temporary objects by itself inside its own loop.
+        autoreleasepool(|_| self.attend_one())
+    }
+
+    fn attend_one(&self) -> bool {
         let app = NSApplication::sharedApplication(self.main);
         let until = NSDate::dateWithTimeIntervalSinceNow(0.25);
         let event = app.nextEventMatchingMask_untilDate_inMode_dequeue(

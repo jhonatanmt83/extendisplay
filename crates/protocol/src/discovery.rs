@@ -46,7 +46,9 @@ pub fn answer_one(socket: &UdpSocket, name: &str, key: &PublicKey, port: u16) ->
         &name.as_bytes()[..end],
     ]
     .concat();
-    socket.send_to(&answer, from).map(drop)
+    // Nobody else suffers if this computer cannot be reached.
+    let _ = socket.send_to(&answer, from);
+    Ok(())
 }
 
 /// One socket per network, because a broadcast only leaves through one of them.

@@ -10,12 +10,12 @@ mod pairing;
 mod session;
 mod status;
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use capture_poc::test_pattern;
 use menu::MenuBar;
@@ -33,13 +33,16 @@ use virtual_display_poc::virtual_display::{Config, VirtualDisplay};
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 const FPS: i32 = 60;
+const ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
-            if let Some(main) = MainThreadMarker::new() {
+            if !io::stderr().is_terminal()
+                && let Some(main) = MainThreadMarker::new()
+            {
                 menu::show_error(main, &message);
             }
             ExitCode::FAILURE
@@ -70,7 +73,9 @@ fn run() -> Result<(), String> {
 
     let listener =
         TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)).map_err(|e| match e.kind() {
-            io::ErrorKind::AddrInUse => "Extendisplay is already open.".into(),
+            io::ErrorKind::AddrInUse => {
+                format!("Extendisplay is already open, or another app uses port {DEFAULT_PORT}.")
+            }
             _ => format!("could not listen on port {DEFAULT_PORT}: {e}"),
         })?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -82,6 +87,7 @@ fn run() -> Result<(), String> {
             s.set_read_timeout(Some(Duration::from_millis(500)))
                 .map(|()| s)
         })
+        // Without this no viewer finds the Mac, not even with its address.
         .map_err(|e| format!("could not listen for viewers that search: {e}"))?;
     let pairing = Pairing::new(store).map_err(|e| format!("could not create a code: {e}"))?;
 
@@ -163,10 +169,16 @@ fn serve(
     stop: &AtomicBool,
 ) -> Result<(), String> {
     announce(&pairing, status);
+    let mut checked = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let (stream, peer) = match listener.accept() {
             Ok(connection) => connection,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // The Mac can change networks while it waits.
+                if checked.elapsed() >= ADDRESS_INTERVAL {
+                    status.lock().unwrap().address = local_address();
+                    checked = Instant::now();
+                }
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -194,7 +206,7 @@ fn serve(
 }
 
 fn announce(pairing: &Pairing, status: &SharedStatus) {
-    let address = local_address().ok().map(|ip| ip.to_string());
+    let address = local_address();
     println!("waiting for a viewer");
     println!("address: {}", address.as_deref().unwrap_or("unknown"));
     *status.lock().unwrap() = Status {
@@ -221,10 +233,10 @@ fn computer_name() -> String {
 }
 
 /// Asks the system which address it would use to go out. Sends nothing.
-fn local_address() -> io::Result<std::net::IpAddr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-    Ok(socket.local_addr()?.ip())
+fn local_address() -> Option<String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
 }
 
 #[cfg(test)]
@@ -245,8 +257,9 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(SharedStatus::default());
         let server = {
-            let stop = Arc::clone(&stop);
+            let (stop, shared) = (Arc::clone(&stop), Arc::clone(&status));
             // A refused viewer never reaches the display, so it does not have to exist.
             let display = Display {
                 id: 0,
@@ -254,15 +267,7 @@ mod tests {
                 height: HEIGHT,
                 fps: FPS,
             };
-            std::thread::spawn(move || {
-                serve(
-                    &listener,
-                    &display,
-                    pairing,
-                    &SharedStatus::default(),
-                    &stop,
-                )
-            })
+            std::thread::spawn(move || serve(&listener, &display, pairing, &shared, &stop))
         };
         let viewer = Identity::generate().unwrap();
         let attempt = |code: &str| {
@@ -272,11 +277,15 @@ mod tests {
                 _ => None,
             }
         };
-        let wrong: Vec<_> = (0..5).map(|_| attempt("wrong")).collect();
+        // The first attempt only ends after the server published its code.
+        attempt("wrong");
+        assert_eq!(status.lock().unwrap().code.as_ref(), Some(&code));
+        let wrong: Vec<_> = (0..4).map(|_| attempt("wrong")).collect();
         let right = attempt(&code);
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap().unwrap();
-        assert_eq!(wrong, [Some(Refusal::WrongCode); 5]);
+        assert_eq!(status.lock().unwrap().code, None);
+        assert_eq!(wrong, [Some(Refusal::WrongCode); 4]);
         assert_eq!(right, Some(Refusal::PairingClosed));
     }
 }

@@ -29,6 +29,15 @@ use protocol::discovery::Search;
 use protocol::store::Store;
 
 fn main() -> eframe::Result {
+    let result = run();
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        window::show_error(&error.to_string());
+    }
+    result
+}
+
+fn run() -> eframe::Result {
     let mut message = unused_arguments(std::env::args().count() - 1);
     while let Some(connection) = choose(message.take())? {
         message = play(connection);

@@ -104,3 +104,16 @@ extern "system" fn on_message(
         }
     }
 }
+
+/// Without a console, this is the only way to learn why the program closed.
+pub fn show_error(message: &str) {
+    let message = windows::core::HSTRING::from(message);
+    unsafe {
+        MessageBoxW(
+            None,
+            &message,
+            w!("Extendisplay could not continue"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}

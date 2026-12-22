@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use protocol::discovery::Host;
+use protocol::secure::PublicKey;
 
 pub const ASK_INTERVAL: Duration = Duration::from_secs(2);
 /// A host can miss some questions, for example on a busy Wi-Fi network.
@@ -27,6 +28,11 @@ impl Found {
             .retain(|(_, seen)| now.duration_since(*seen) < FORGET_AFTER);
         self.0
             .sort_by(|(a, _), (b, _)| (&a.name, a.key).cmp(&(&b.name, b.key)));
+    }
+
+    /// Lets another address of the same host take its place.
+    pub fn forget(&mut self, key: &PublicKey) {
+        self.0.retain(|(host, _)| host.key != *key);
     }
 
     pub fn hosts(&self) -> impl Iterator<Item = &Host> {
@@ -67,5 +73,8 @@ mod tests {
         found.update(vec![], start + FORGET_AFTER * 2);
         found.update(vec![wifi.clone()], start + FORGET_AFTER * 2);
         assert_eq!(found.hosts().collect::<Vec<_>>(), [&wifi]);
+        // So does another address after a failed connection.
+        found.forget(&wifi.key);
+        assert_eq!(found.hosts().count(), 0);
     }
 }

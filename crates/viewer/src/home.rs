@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, CornerRadius, Frame, Layout, Margin, RichText,
@@ -25,6 +25,8 @@ const ERROR: Color32 = Color32::from_rgb(0xff, 0x9b, 0x94);
 /// Comfortable for a finger or the pen.
 const TOUCH: f32 = 44.0;
 const CODE_LENGTH: usize = 6;
+/// How long a typed address can take to answer.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where the window leaves the connection when it closes.
 pub type Outcome = Arc<Mutex<Option<Connection>>>;
@@ -42,6 +44,8 @@ pub struct Home {
     forgotten: Vec<PublicKey>,
     connecting: Option<(PublicKey, Receiver<Result<Connection, Problem>>)>,
     address: Option<String>,
+    /// A typed address that has not answered yet.
+    awaited: Option<(IpAddr, Instant)>,
 }
 
 enum Action {
@@ -68,6 +72,7 @@ impl Home {
             forgotten: Vec::new(),
             connecting: None,
             address: None,
+            awaited: None,
         }
     }
 
@@ -97,8 +102,7 @@ impl Home {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Answers and connections arrive without any input from the user.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(250));
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
 
         let panel = Frame::new().fill(BACKGROUND).inner_margin(Margin::same(28));
         CentralPanel::default().frame(panel).show(ui, |ui| {
@@ -182,11 +186,13 @@ impl Home {
                 ui.label(RichText::new("Type the 6 numbers that the Mac shows").color(FAINT));
                 ui.horizontal(|ui| {
                     let field = TextEdit::singleline(code)
-                        .char_limit(CODE_LENGTH)
+                        // Leaves room for spaces in a pasted code.
+                        .char_limit(CODE_LENGTH * 2)
                         .font(egui::FontId::monospace(24.0))
                         .desired_width(130.0);
                     let field = ui.add(field);
                     code.retain(|c| c.is_ascii_digit());
+                    code.truncate(CODE_LENGTH);
                     if code.is_empty() && ui.memory(|m| m.focused().is_none()) {
                         field.request_focus();
                     }
@@ -234,6 +240,8 @@ impl Home {
                     self.searches.push(search);
                     self.asked = None;
                     self.address = None;
+                    self.message = None;
+                    self.awaited = Some((target, Instant::now()));
                 }
                 Err(e) => self.message = Some(format!("Could not search: {e}")),
             }
@@ -246,7 +254,15 @@ impl Home {
             self.searches.iter().for_each(Search::ask);
             self.asked = Some(now);
         }
-        let answers = self.searches.iter().flat_map(Search::answers).collect();
+        let answers: Vec<Host> = self.searches.iter().flat_map(Search::answers).collect();
+        if let Some((address, since)) = self.awaited {
+            if answers.iter().any(|host| host.address.ip() == address) {
+                self.awaited = None;
+            } else if now - since >= ANSWER_LIMIT {
+                self.awaited = None;
+                self.message = Some(format!("No Mac answered at {address}."));
+            }
+        }
         self.found.update(answers, now);
     }
 
@@ -277,7 +293,11 @@ impl Home {
             Ok(connection) => {
                 self.pairing = None;
                 self.forgotten.retain(|host| *host != key);
-                if let Err(e) = self.store.trust(connection.host) {
+                if connection.host != key {
+                    self.message = Some("Another Mac answered. Try again.".into());
+                    return false;
+                }
+                if let Err(e) = self.store.trust(key) {
                     self.message = Some(format!("Could not remember the Mac: {e}"));
                     return false;
                 }
@@ -294,6 +314,7 @@ impl Home {
                 self.pairing = Some((key, String::new()));
             }
             Err(Problem::Other(reason)) => {
+                self.found.forget(&key);
                 self.message = Some(format!("Could not connect: {reason}"));
             }
         }
@@ -326,6 +347,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use eframe::egui::accesskit::Role;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use protocol::HostMessage;
@@ -418,7 +440,9 @@ mod tests {
     }
 
     fn type_code(harness: &mut Harness<'_, Home>, code: &str) {
-        harness.state_mut().pairing.as_mut().unwrap().1 = code.into();
+        harness.get_by_role(Role::TextInput).focus();
+        harness.step();
+        harness.get_by_role(Role::TextInput).type_text(code);
         harness.step();
         harness.get_by_label("Pair").click();
     }
@@ -440,7 +464,7 @@ mod tests {
             shows("Wrong code. Check the numbers on the Mac."),
         );
         assert!(outcome.lock().unwrap().is_none());
-        type_code(&mut harness, "123456");
+        type_code(&mut harness, "123 456");
         wait_for(&mut harness, |_| outcome.lock().unwrap().is_some());
         let connection = outcome.lock().unwrap().take().unwrap();
         assert_eq!((connection.host, connection.size), (key, (1920, 1080)));
@@ -449,6 +473,17 @@ mod tests {
         harness.get_by_label("Paired");
         harness.get_by_label("Connect").click();
         wait_for(&mut harness, |_| outcome.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn says_when_a_typed_address_does_not_answer() {
+        let folder = Folder::new("silent");
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let search = Search::only(silent.local_addr().unwrap()).unwrap();
+        let (mut harness, _) = open(folder.store(), search);
+        let long_ago = Instant::now() - ANSWER_LIMIT;
+        harness.state_mut().awaited = Some(("127.0.0.1".parse().unwrap(), long_ago));
+        wait_for(&mut harness, shows("No Mac answered at 127.0.0.1."));
     }
 
     #[test]
