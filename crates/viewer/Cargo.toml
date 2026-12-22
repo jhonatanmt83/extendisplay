@@ -29,3 +29,11 @@ features = [
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+gstreamer = { version = "0.25", features = ["v1_24"] }
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+gtk4 = { version = "0.11", features = ["v4_14"] }
+async-channel = "2.5"

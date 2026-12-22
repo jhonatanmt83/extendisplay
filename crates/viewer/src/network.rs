@@ -1,12 +1,18 @@
 //! Threads that keep the network away from the window and the video.
 
 use std::net::{Shutdown, TcpStream};
-use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(windows)]
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Sender};
 
+#[cfg(windows)]
+use protocol::HostMessage;
+use protocol::ViewerMessage;
 use protocol::secure::SecureWriter;
-use protocol::{HostMessage, ViewerMessage};
 
-use crate::connection::{self, Failure};
+#[cfg(windows)]
+use crate::connection;
+use crate::connection::Failure;
 
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
 pub const MAX_HELD_FRAMES: u32 = 3;
@@ -28,6 +34,7 @@ pub fn send(mut output: SecureWriter<TcpStream>, stream: TcpStream) -> Sender<Vi
 
 /// Receives on its own thread, so the video thread knows if newer messages are waiting.
 /// The host limits how many can wait here.
+#[cfg(windows)]
 pub fn receive(mut input: connection::Input) -> Receiver<Result<HostMessage, String>> {
     let (messages, inbox) = mpsc::channel();
     std::thread::spawn(move || {
