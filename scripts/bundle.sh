@@ -1,15 +1,15 @@
 #!/bin/sh
 # Usage: bundle.sh CRATE "App Name"
-# Builds an app, so macOS grants permissions to it and not to the terminal.
+# Builds an optimized app, so macOS grants permissions to it and not to the terminal.
 # sign.sh keeps those permissions across builds.
 set -eu
 cd "$(dirname "$0")/.."
 crate=$1
 name=$2
-cargo build -p "$crate"
+cargo build --release -p "$crate"
 app="target/$name.app"
 mkdir -p "$app/Contents/MacOS"
-cp "target/debug/$crate" "$app/Contents/MacOS/"
+cp "target/release/$crate" "$app/Contents/MacOS/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
