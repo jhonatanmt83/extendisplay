@@ -78,34 +78,36 @@ impl Layer {
     }
 
     fn resize(&self, width: i32, height: i32) {
-        if self.surface.is_destroyed() || width <= 0 || height <= 0 {
+        if width <= 0 || height <= 0 {
             return;
         }
-        if self.size.replace((width, height)) == (width, height) {
+        if self.size.replace((width, height)) != (width, height) {
+            self.apply();
+        }
+    }
+
+    fn apply(&self) {
+        let (width, height) = self.size.get();
+        if self.surface.is_destroyed() || width == 0 {
             return;
         }
+        let receives = self.receives.get();
+        let region = if receives {
+            Region::create_rectangle(&RectangleInt::new(0, 0, width, height))
+        } else {
+            Region::create()
+        };
+        self.surface.set_input_region(Some(&region));
+
+        // GNOME remembers what is under the pen until something changes its size, so a
+        // region alone does nothing. The line that comes and goes is out of the screen.
+        let height = height + i32::from(receives);
         let corner = gdk::Rectangle::new(0, 0, 1, 1);
         let layout =
             gdk::PopupLayout::new(&corner, gdk::Gravity::NorthWest, gdk::Gravity::NorthWest);
         if let Some(popup) = self.surface.downcast_ref::<gdk::Popup>() {
             popup.present(width, height, &layout);
         }
-        self.apply();
-    }
-
-    fn apply(&self) {
-        if self.surface.is_destroyed() {
-            return;
-        }
-        let (width, height) = self.size.get();
-        let everything = Region::create_rectangle(&RectangleInt::new(0, 0, width, height));
-        let nothing = Region::create();
-        let region = if self.receives.get() {
-            &everything
-        } else {
-            &nothing
-        };
-        self.surface.set_input_region(Some(region));
         // GTK sends the region with the next image.
         self.surface.queue_render();
     }
