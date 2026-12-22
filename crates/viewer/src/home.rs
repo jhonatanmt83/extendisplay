@@ -370,11 +370,19 @@ mod tests {
 
     /// A Mac on the loopback network, without a display.
     fn start_host(identity: Identity, trusted: Vec<PublicKey>) -> Search {
+        let key = *identity.public();
+        start_host_announcing(key, identity, trusted)
+    }
+
+    fn start_host_announcing(
+        key: PublicKey,
+        identity: Identity,
+        trusted: Vec<PublicKey>,
+    ) -> Search {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let search = Search::only(socket.local_addr().unwrap()).unwrap();
-        let key = *identity.public();
         std::thread::spawn(move || while answer_one(&socket, "Studio", &key, port).is_ok() {});
         std::thread::spawn(move || {
             let mut door = Door(trusted);
@@ -484,6 +492,22 @@ mod tests {
         let long_ago = Instant::now() - ANSWER_LIMIT;
         harness.state_mut().awaited = Some(("127.0.0.1".parse().unwrap(), long_ago));
         wait_for(&mut harness, shows("No Mac answered at 127.0.0.1."));
+    }
+
+    #[test]
+    fn does_not_trust_a_mac_that_is_not_the_chosen_one() {
+        let folder = Folder::new("other");
+        let chosen = *Identity::generate().unwrap().public();
+        let search = start_host_announcing(chosen, Identity::generate().unwrap(), vec![]);
+        let (mut harness, outcome) = open(folder.store(), search);
+
+        wait_for(&mut harness, shows("New"));
+        harness.get_by_label("Connect").click();
+        wait_for(&mut harness, shows("Pair"));
+        type_code(&mut harness, "123456");
+        wait_for(&mut harness, shows("Another Mac answered. Try again."));
+        assert!(outcome.lock().unwrap().is_none());
+        assert!(folder.store().trusted().is_empty());
     }
 
     #[test]

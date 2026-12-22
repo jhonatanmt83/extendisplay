@@ -161,9 +161,12 @@ fn play(
             renderer.show(&picture).map_err(step("show a frame"))?;
             held -= 1;
             skipped_in_a_row = 0;
-            output.send(ViewerMessage::Presented {
-                frame: picture.frame,
-            })?;
+            confirm(
+                &output,
+                ViewerMessage::Presented {
+                    frame: picture.frame,
+                },
+            )?;
         }
         let message = match next {
             Some(message) => message,
@@ -172,7 +175,7 @@ fn play(
         let (id, data) = match message {
             HostMessage::Frame { id, data } => (id, data),
             HostMessage::Ping => {
-                output.send(ViewerMessage::Pong)?;
+                confirm(&output, ViewerMessage::Pong)?;
                 continue;
             }
             _ => return Err("the Mac sent an unexpected message".into()),
@@ -188,12 +191,18 @@ fn play(
         for frame in skipped {
             held -= 1;
             skipped_in_a_row += 1;
-            output.send(ViewerMessage::Skipped { frame })?;
+            confirm(&output, ViewerMessage::Skipped { frame })?;
         }
         if held > MAX_HELD_FRAMES {
             return Err(format!("the decoder is holding {held} frames").into());
         }
     }
+}
+
+fn confirm(output: &Sender<ViewerMessage>, message: ViewerMessage) -> Result<(), Failure> {
+    // The sending thread only stops when it can no longer write.
+    let ended = |_| "the connection with the Mac ended".into();
+    output.send(message).map_err(ended)
 }
 
 fn step(action: &'static str) -> impl Fn(windows::core::Error) -> Failure {
