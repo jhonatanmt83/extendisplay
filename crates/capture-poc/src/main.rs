@@ -4,12 +4,6 @@
 //! default, captures every frame. Run it through `bundle.sh`, so macOS grants screen recording to
 //! this app only and not to the terminal.
 
-mod annexb;
-mod capture;
-mod encoder;
-mod stats;
-mod test_pattern;
-
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
@@ -17,13 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use capture::{Capture, Event};
-use encoder::Encoder;
+use capture_poc::capture::{self, Capture, Event};
+use capture_poc::encoder::{self, Encoder};
+use capture_poc::stats::Stats;
+use capture_poc::test_pattern;
 use objc2::MainThreadMarker;
 use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_core_media::CMClock;
-use stats::Stats;
 use virtual_display_poc::displays::{active_displays, pump, wait_until};
 use virtual_display_poc::virtual_display::{self, VirtualDisplay};
 

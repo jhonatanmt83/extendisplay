@@ -70,7 +70,7 @@ fn write_times(f: &mut fmt::Formatter<'_>, label: &str, times: &[f64]) -> fmt::R
     )
 }
 
-fn percentile(times: &[f64], percent: usize) -> Option<f64> {
+pub fn percentile(times: &[f64], percent: usize) -> Option<f64> {
     let mut sorted = times.to_vec();
     sorted.sort_unstable_by(f64::total_cmp);
     let rank = (sorted.len() * percent).div_ceil(100).max(1);
