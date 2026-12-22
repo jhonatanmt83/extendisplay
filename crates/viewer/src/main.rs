@@ -10,6 +10,8 @@ mod decoder;
 mod gpu;
 #[cfg(any(windows, test))]
 mod layout;
+#[cfg(any(windows, test))]
+mod pacing;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]

@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 std::thread::sleep(delay);
                 ViewerMessage::Presented { frame: id }.write(&mut stream)?;
             }
+            HostMessage::Ping => ViewerMessage::Pong.write(&mut stream)?,
             other => println!("{other:?}"),
         }
     }

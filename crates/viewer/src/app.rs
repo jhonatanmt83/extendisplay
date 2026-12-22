@@ -7,9 +7,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
 
-use protocol::{DEFAULT_PORT, HostMessage, Rejection, VERSION, ViewerMessage};
+use protocol::{DEFAULT_PORT, HostMessage, Rejection, SILENCE_LIMIT, VERSION, ViewerMessage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{
@@ -18,13 +17,12 @@ use windows::Win32::System::Power::{
 
 use crate::decoder::{Decoder, Picture};
 use crate::gpu::Gpu;
+use crate::pacing;
 use crate::renderer::Renderer;
 use crate::window::{Closer, Window};
 
-type Frame = (u32, Vec<u8>);
 type Failure = Box<dyn Error + Send + Sync>;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
 const MAX_HELD_FRAMES: u32 = 3;
 
@@ -45,15 +43,19 @@ fn run() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
     let address = args.next().map_or_else(|| ask("Mac address: "), Ok)?;
     let code = args.next().map_or_else(|| ask("Code: "), Ok)?;
+    if args.next().is_some() {
+        return Err("usage: viewer [ADDRESS CODE]".into());
+    }
     let address: IpAddr = address
         .trim()
         .parse()
         .map_err(|_| "the address must look like 192.168.1.20")?;
 
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::new(address, DEFAULT_PORT), TIMEOUT)
-        .map_err(|e| format!("could not reach the Mac: {e}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&SocketAddr::new(address, DEFAULT_PORT), SILENCE_LIMIT)
+            .map_err(|e| format!("could not reach the Mac: {e}"))?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(SILENCE_LIMIT))?;
     ViewerMessage::Hello {
         version: VERSION,
         code: code.trim().to_string(),
@@ -66,9 +68,10 @@ fn run() -> Result<(), Failure> {
         HostMessage::Rejected(Rejection::Version) => {
             return Err("the Mac runs another version".into());
         }
-        HostMessage::Frame { .. } => return Err("the Mac sent an unexpected message".into()),
+        HostMessage::Frame { .. } | HostMessage::Ping => {
+            return Err("the Mac sent an unexpected message".into());
+        }
     };
-    stream.set_read_timeout(None)?;
     println!("connected, {}x{}. Esc closes the image", source.0, source.1);
 
     let window = Window::open()?;
@@ -78,13 +81,10 @@ fn run() -> Result<(), Failure> {
         let (closing, output) = (Arc::clone(&closing), stream.try_clone()?);
         std::thread::spawn(move || {
             let result = play(input, output, closer, source, screen);
-            closer.close();
             // Closing the window interrupts the video, which is not an error.
-            if closing.load(Ordering::SeqCst) {
-                Ok(())
-            } else {
-                result
-            }
+            let expected = closing.load(Ordering::SeqCst);
+            closer.close();
+            if expected { Ok(()) } else { result }
         })
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
@@ -94,19 +94,16 @@ fn run() -> Result<(), Failure> {
     video.join().map_err(|_| "the video thread crashed")?
 }
 
-/// Receives on its own thread, so the video thread knows if newer frames are waiting.
+/// Receives on its own thread, so the video thread knows if newer messages are waiting.
 /// The host limits how many can wait here.
-fn receive_frames(mut input: BufReader<TcpStream>) -> Receiver<Result<Frame, String>> {
-    let (frames, inbox) = mpsc::channel();
+fn receive(mut input: BufReader<TcpStream>) -> Receiver<Result<HostMessage, String>> {
+    let (messages, inbox) = mpsc::channel();
     std::thread::spawn(move || {
         loop {
-            let frame = match HostMessage::read(&mut input) {
-                Ok(HostMessage::Frame { id, data }) => Ok((id, data)),
-                Ok(_) => Err("the Mac sent an unexpected message".to_string()),
-                Err(e) => Err(format!("the connection with the Mac ended: {e}")),
-            };
-            let ended = frame.is_err();
-            if frames.send(frame).is_err() || ended {
+            let message = HostMessage::read(&mut input)
+                .map_err(|e| format!("the connection with the Mac ended: {e}"));
+            let ended = message.is_err();
+            if messages.send(message).is_err() || ended {
                 break;
             }
         }
@@ -130,26 +127,38 @@ fn play(
     let renderer =
         Renderer::new(&gpu, window.handle(), source, screen).map_err(step("prepare the screen"))?;
 
-    let frames = receive_frames(input);
+    let messages = receive(input);
     let mut held = 0;
+    let mut skipped_in_a_row = 0;
     let mut newest: Option<Picture> = None;
     loop {
-        // Every frame must be decoded, but only the newest is worth showing: the
-        // screen is as fast as the stream, so a queue would never empty by itself.
-        let (id, data) = match frames.try_recv() {
-            Ok(frame) => frame?,
-            Err(TryRecvError::Empty) => {
-                if let Some(picture) = newest.take() {
-                    renderer.show(&picture).map_err(step("show a frame"))?;
-                    held -= 1;
-                    ViewerMessage::Presented {
-                        frame: picture.frame,
-                    }
-                    .write(&mut output)?;
-                }
-                frames.recv()??
-            }
+        let next = match messages.try_recv() {
+            Ok(message) => Some(message?),
+            Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => return Err("the network thread crashed".into()),
+        };
+        if pacing::must_show(next.is_some(), skipped_in_a_row)
+            && let Some(picture) = newest.take()
+        {
+            renderer.show(&picture).map_err(step("show a frame"))?;
+            held -= 1;
+            skipped_in_a_row = 0;
+            ViewerMessage::Presented {
+                frame: picture.frame,
+            }
+            .write(&mut output)?;
+        }
+        let message = match next {
+            Some(message) => message,
+            None => messages.recv()??,
+        };
+        let (id, data) = match message {
+            HostMessage::Frame { id, data } => (id, data),
+            HostMessage::Ping => {
+                ViewerMessage::Pong.write(&mut output)?;
+                continue;
+            }
+            _ => return Err("the Mac sent an unexpected message".into()),
         };
         held += 1;
         let mut skipped = Vec::new();
@@ -161,6 +170,7 @@ fn play(
             .map_err(step("decode a frame"))?;
         for frame in skipped {
             held -= 1;
+            skipped_in_a_row += 1;
             ViewerMessage::Skipped { frame }.write(&mut output)?;
         }
         if held > MAX_HELD_FRAMES {

@@ -81,10 +81,13 @@ fn run() -> Result<(), String> {
     }
     let mut window = None;
     if pattern {
-        wait_until(|| {
+        let shown = wait_until(|| {
             window = test_pattern::show(main, id);
             Ok(window.is_some())
         })?;
+        if !shown {
+            return Err("could not show the test pattern".into());
+        }
     }
 
     let server = {
@@ -122,7 +125,12 @@ fn serve(
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            Err(e) => return Err(format!("could not accept viewers: {e}")),
+            // For example, a viewer that left before it was accepted.
+            Err(e) => {
+                eprintln!("could not accept a viewer: {e}");
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
         };
         if !pairing::is_local(peer.ip()) {
             eprintln!("refused a viewer outside the local network");

@@ -6,9 +6,14 @@
 //! The connection is not encrypted. Use it on a trusted local network only.
 
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const DEFAULT_PORT: u16 = 45800;
+
+/// The host sends a `Ping` this often, so silence means the other side is gone.
+pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Small, because the host reads the first one before it knows the peer.
 const MAX_VIEWER_BODY: usize = 256;
@@ -28,6 +33,8 @@ pub enum ViewerMessage {
     Skipped {
         frame: u32,
     },
+    /// Answers a `Ping`.
+    Pong,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +49,8 @@ pub enum HostMessage {
         id: u32,
         data: Vec<u8>,
     },
+    /// Checks that the viewer is still there.
+    Ping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +67,7 @@ impl ViewerMessage {
             }
             Self::Presented { frame } => send(out, 2, &[&frame.to_be_bytes()]),
             Self::Skipped { frame } => send(out, 3, &[&frame.to_be_bytes()]),
+            Self::Pong => send(out, 4, &[]),
         }
     }
 
@@ -76,6 +86,7 @@ impl ViewerMessage {
             3 => Self::Skipped {
                 frame: u32::from_be_bytes(fields.take()?),
             },
+            4 => Self::Pong,
             _ => return Err(invalid("unknown message kind")),
         };
         fields.finish()?;
@@ -92,6 +103,7 @@ impl HostMessage {
             Self::Rejected(Rejection::Version) => send(out, 2, &[&[1]]),
             Self::Rejected(Rejection::Code) => send(out, 2, &[&[2]]),
             Self::Frame { id, data } => send(out, 3, &[&id.to_be_bytes(), data]),
+            Self::Ping => send(out, 4, &[]),
         }
     }
 
@@ -112,6 +124,7 @@ impl HostMessage {
                 id: u32::from_be_bytes(fields.take()?),
                 data: fields.rest().to_vec(),
             },
+            4 => Self::Ping,
             _ => return Err(invalid("unknown message kind")),
         };
         fields.finish()?;
@@ -189,6 +202,7 @@ mod tests {
             },
             ViewerMessage::Presented { frame: 70_000 },
             ViewerMessage::Skipped { frame: 70_001 },
+            ViewerMessage::Pong,
         ];
         let mut wire = Vec::new();
         for message in &messages {
@@ -214,6 +228,7 @@ mod tests {
                 id: 7,
                 data: vec![0, 0, 0, 1, 0x65],
             },
+            HostMessage::Ping,
         ];
         let mut wire = Vec::new();
         for message in &messages {

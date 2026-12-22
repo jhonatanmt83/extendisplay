@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,14 +15,13 @@ use capture_poc::stats::percentile;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMTime;
 use objc2_core_video::CVImageBuffer;
-use protocol::{HostMessage, Rejection, VERSION, ViewerMessage};
+use protocol::{HostMessage, PING_INTERVAL, Rejection, SILENCE_LIMIT, VERSION, ViewerMessage};
 
 use crate::gate::Gate;
 use crate::pairing::Pairing;
 
 const MAX_FRAMES_IN_FLIGHT: usize = 4;
 const BITS_PER_SECOND: i32 = 20_000_000;
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct Display {
@@ -55,15 +54,15 @@ pub fn run(
     let network = |e: io::Error| format!("network error: {e}");
     stream.set_nodelay(true).map_err(network)?;
     stream
-        .set_write_timeout(Some(NETWORK_TIMEOUT))
-        .map_err(network)?;
-    stream
-        .set_read_timeout(Some(NETWORK_TIMEOUT))
+        .set_write_timeout(Some(SILENCE_LIMIT))
         .map_err(network)?;
     let mut writer = stream;
-    let mut reader = BufReader::new(stream.try_clone().map_err(network)?);
 
-    if let Some(rejection) = greet(&mut reader, pairing)? {
+    let mut greeting = DeadlineReader {
+        stream,
+        deadline: Instant::now() + SILENCE_LIMIT,
+    };
+    if let Some(rejection) = greet(&mut greeting, pairing)? {
         HostMessage::Rejected(rejection)
             .write(&mut writer)
             .map_err(network)?;
@@ -72,8 +71,11 @@ pub fn run(
             Rejection::Code => "wrong code".into(),
         });
     }
-    // A still screen sends no frames, so silence is normal from here on.
-    stream.set_read_timeout(None).map_err(network)?;
+    // Without frames to confirm, the viewer still answers the pings.
+    stream
+        .set_read_timeout(Some(SILENCE_LIMIT))
+        .map_err(network)?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(network)?);
     HostMessage::Welcome {
         width: display.width,
         height: display.height,
@@ -143,11 +145,15 @@ pub fn run(
                             break "the viewer skipped an unknown frame".to_string();
                         }
                     }
+                    Ok(ViewerMessage::Pong) => continue,
                     Ok(ViewerMessage::Hello { .. }) => {
                         break "the viewer sent an unexpected message".to_string();
                     }
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                         break "the viewer disconnected".to_string();
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        break "the viewer stopped answering".to_string();
                     }
                     Err(e) => break format!("network error: {e}"),
                 }
@@ -162,6 +168,7 @@ pub fn run(
 
     let mut next_id = 0u32;
     let mut next_report = Instant::now() + REPORT_INTERVAL;
+    let mut next_ping = Instant::now() + PING_INTERVAL;
     let reason = loop {
         if stop.load(Ordering::SeqCst) {
             break "stopped".to_string();
@@ -169,6 +176,12 @@ pub fn run(
         if Instant::now() >= next_report {
             print!("{}", report.lock().unwrap().take());
             next_report += REPORT_INTERVAL;
+        }
+        if Instant::now() >= next_ping {
+            if let Err(e) = HostMessage::Ping.write(&mut writer) {
+                break format!("network error: {e}");
+            }
+            next_ping = Instant::now() + PING_INTERVAL;
         }
         match inbox.recv_timeout(Duration::from_millis(100)) {
             Ok(Event::Encoded(frame)) => {
@@ -206,10 +219,24 @@ pub fn run(
     Ok(reason)
 }
 
-fn greet(
-    reader: &mut BufReader<TcpStream>,
-    pairing: &mut Pairing,
-) -> Result<Option<Rejection>, String> {
+/// Limits the total time of a message, not only the time between its bytes.
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buffer)
+    }
+}
+
+fn greet(reader: &mut impl Read, pairing: &mut Pairing) -> Result<Option<Rejection>, String> {
     match ViewerMessage::read(reader) {
         Ok(ViewerMessage::Hello { version, .. }) if version != VERSION => {
             Ok(Some(Rejection::Version))
@@ -299,7 +326,31 @@ impl fmt::Display for Report {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::net::TcpListener;
+
     use super::*;
+
+    #[test]
+    fn a_viewer_cannot_stretch_its_greeting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        std::thread::spawn(move || {
+            // A valid length, then one byte at a time.
+            let _ = slow.write_all(&[0, 0, 0, 200]);
+            while slow.write_all(&[1]).is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let mut reader = DeadlineReader {
+            stream: &stream,
+            deadline: start + Duration::from_millis(200),
+        };
+        assert!(greet(&mut reader, &mut Pairing::new().unwrap()).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn a_frame_is_confirmed_once_even_across_reports() {
