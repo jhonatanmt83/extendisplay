@@ -1,4 +1,4 @@
-//! Messages between the host (Mac) and the viewer (Windows).
+//! Messages between the host (Mac) and the viewer (Windows or Linux).
 //!
 //! Every message is a big-endian `u32` body length, then the body: one byte
 //! with the message kind, followed by its fields in big-endian order.

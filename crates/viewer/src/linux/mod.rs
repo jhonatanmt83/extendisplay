@@ -29,6 +29,8 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
         stream,
         ..
     } = connection;
+    // Linux finds the icon with it.
+    gtk4::glib::set_prgname(Some("extendisplay"));
     gtk4::init()?;
     let output = send(output, stream.try_clone()?);
     let (events, inbox) = async_channel::unbounded();

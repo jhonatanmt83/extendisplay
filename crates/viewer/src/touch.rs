@@ -89,7 +89,7 @@ impl Touch {
         gestures
     }
 
-    /// Windows took the finger back, for example because it was the palm.
+    /// The system took the finger back, for example because it was the palm.
     pub fn cancel(&mut self, id: u32) -> Vec<Gesture> {
         let Some((_, point)) = self
             .fingers
