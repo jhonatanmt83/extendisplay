@@ -2,8 +2,10 @@
 # Installs the viewer for the current Linux user, with an icon in the applications menu.
 # Usage: install-linux.sh [BINARY]. Without a binary, builds it first.
 set -eu
-cd "$(dirname "$0")/.."
 binary=${1:-}
+# The next line changes the folder, so a relative path would point somewhere else.
+[ -z "$binary" ] || binary=$(realpath -e -- "$binary")
+cd "$(dirname "$0")/.."
 if [ -z "$binary" ]; then
     cargo build --release -p viewer
     binary="${CARGO_TARGET_DIR:-target}/release/viewer"
