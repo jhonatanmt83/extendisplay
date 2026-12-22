@@ -13,6 +13,8 @@ mod home;
 mod layout;
 #[cfg(any(windows, test))]
 mod pacing;
+#[cfg(any(windows, test))]
+mod pen;
 #[cfg(windows)]
 mod player;
 #[cfg(windows)]

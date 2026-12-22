@@ -12,7 +12,7 @@ pub mod store;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const DEFAULT_PORT: u16 = 45800;
 
 /// The host sends a `Ping` this often, so silence means the other side is gone.
@@ -27,11 +27,33 @@ pub enum ViewerMessage {
     /// The first message. It proves that the connection is not a repeated recording.
     Ready,
     /// The frame was handed to the screen.
-    Presented { frame: u32 },
+    Presented {
+        frame: u32,
+    },
     /// The frame was decoded but not shown, because a newer one was waiting.
-    Skipped { frame: u32 },
+    Skipped {
+        frame: u32,
+    },
     /// Answers a `Ping`.
     Pong,
+    Pen(Pen),
+    /// The pen is too far to be detected.
+    PenAway,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pen {
+    /// From one edge of the display to the other, over the whole range.
+    pub x: u16,
+    pub y: u16,
+    /// Over the whole range.
+    pub pressure: u16,
+    /// Degrees from the vertical, positive to the right.
+    pub tilt_x: i8,
+    /// Degrees from the vertical, positive toward the user.
+    pub tilt_y: i8,
+    /// False while the pen hovers.
+    pub touching: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +78,19 @@ impl ViewerMessage {
             Self::Presented { frame } => send(out, 2, &[&frame.to_be_bytes()]),
             Self::Skipped { frame } => send(out, 3, &[&frame.to_be_bytes()]),
             Self::Pong => send(out, 4, &[]),
+            Self::Pen(pen) => send(
+                out,
+                5,
+                &[
+                    &pen.x.to_be_bytes(),
+                    &pen.y.to_be_bytes(),
+                    &pen.pressure.to_be_bytes(),
+                    &pen.tilt_x.to_be_bytes(),
+                    &pen.tilt_y.to_be_bytes(),
+                    &[pen.touching.into()],
+                ],
+            ),
+            Self::PenAway => send(out, 6, &[]),
         }
     }
 
@@ -71,6 +106,19 @@ impl ViewerMessage {
                 frame: u32::from_be_bytes(fields.take()?),
             },
             4 => Self::Pong,
+            5 => Self::Pen(Pen {
+                x: u16::from_be_bytes(fields.take()?),
+                y: u16::from_be_bytes(fields.take()?),
+                pressure: u16::from_be_bytes(fields.take()?),
+                tilt_x: i8::from_be_bytes(fields.take()?),
+                tilt_y: i8::from_be_bytes(fields.take()?),
+                touching: match fields.take()? {
+                    [0] => false,
+                    [1] => true,
+                    _ => return Err(invalid("invalid pen state")),
+                },
+            }),
+            6 => Self::PenAway,
             _ => return Err(invalid("unknown message kind")),
         };
         fields.finish()?;
@@ -177,6 +225,15 @@ mod tests {
             ViewerMessage::Presented { frame: 70_000 },
             ViewerMessage::Skipped { frame: 70_001 },
             ViewerMessage::Pong,
+            ViewerMessage::Pen(Pen {
+                x: 1,
+                y: 65_535,
+                pressure: 40_000,
+                tilt_x: -60,
+                tilt_y: 45,
+                touching: true,
+            }),
+            ViewerMessage::PenAway,
         ];
         let mut wire = Vec::new();
         for message in &messages {
@@ -222,6 +279,8 @@ mod tests {
             &[0, 0, 0, 1, 9],
             &[0, 0, 0, 3, 2, 0, 0],
             &[0, 0, 0, 6, 2, 0, 0, 0, 0, 0],
+            // A pen that neither touches nor hovers.
+            &[0, 0, 0, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0, 2],
         ] {
             let error = ViewerMessage::read(&mut &wire[..]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{wire:?}");

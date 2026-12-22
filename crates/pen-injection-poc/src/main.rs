@@ -5,15 +5,15 @@
 //! Run it through `bundle.sh`, so macOS grants the permission to this app only
 //! and not to the whole terminal.
 
-mod pen;
-
 use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::Duration;
 
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGPreflightPostEventAccess, CGRequestPostEventAccess};
-use pen::{Phase, Sample, point_event, post, proximity_event, proximity_move_event};
+use pen_injection_poc::pen::{
+    Phase, Sample, point_event, post, proximity_event, proximity_move_event,
+};
 
 const COUNTDOWN_SECONDS: u32 = 5;
 const SAMPLES: usize = 240;

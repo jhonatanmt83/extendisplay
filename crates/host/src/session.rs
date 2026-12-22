@@ -20,6 +20,7 @@ use protocol::{HostMessage, PING_INTERVAL, SILENCE_LIMIT, ViewerMessage};
 
 use crate::gate::Gate;
 use crate::pairing::Pairing;
+use crate::pen::Tablet;
 use crate::status::SharedStatus;
 
 const MAX_FRAMES_IN_FLIGHT: usize = 4;
@@ -118,6 +119,7 @@ pub fn run(
     let confirmations = {
         let (gate, encoder, report) =
             (Arc::clone(&gate), Arc::clone(&encoder), Arc::clone(&report));
+        let mut tablet = Tablet::new(display.id);
         std::thread::spawn(move || {
             let reason = loop {
                 match ViewerMessage::read(&mut reader) {
@@ -132,6 +134,14 @@ pub fn run(
                         }
                     }
                     Ok(ViewerMessage::Pong) => continue,
+                    Ok(ViewerMessage::Pen(pen)) => {
+                        tablet.moved(pen);
+                        continue;
+                    }
+                    Ok(ViewerMessage::PenAway) => {
+                        tablet.away();
+                        continue;
+                    }
                     Ok(ViewerMessage::Ready) => {
                         break "the viewer sent an unexpected message".to_string();
                     }

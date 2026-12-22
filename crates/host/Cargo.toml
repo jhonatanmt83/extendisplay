@@ -14,5 +14,6 @@ objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-foundation = "0.3"
+pen-injection-poc = { path = "../pen-injection-poc" }
 protocol = { path = "../protocol" }
 virtual-display-poc = { path = "../virtual-display-poc" }

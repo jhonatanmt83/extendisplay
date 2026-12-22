@@ -7,6 +7,7 @@
 mod gate;
 mod menu;
 mod pairing;
+mod pen;
 mod session;
 mod status;
 
@@ -26,14 +27,15 @@ use pairing::Pairing;
 use protocol::store::Store;
 use protocol::{DEFAULT_PORT, discovery};
 use session::Display;
-use status::{SharedStatus, Status};
+use status::SharedStatus;
 use virtual_display_poc::displays::{active_displays, wait_until};
 use virtual_display_poc::virtual_display::{Config, VirtualDisplay};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
 const FPS: i32 = 60;
-const ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// For what the user can change outside the app: the network and the permissions.
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     match run() {
@@ -147,8 +149,16 @@ fn run() -> Result<(), String> {
         })
     };
     let mut menu = MenuBar::new(main);
+    if !pen::allowed() {
+        pen::request();
+    }
+    let mut checked: Option<Instant> = None;
     // The main thread keeps servicing macOS while the server works.
     while !stop.load(Ordering::SeqCst) && !server.is_finished() {
+        if checked.is_none_or(|at| at.elapsed() >= CHECK_INTERVAL) {
+            status.lock().unwrap().pen = pen::allowed();
+            checked = Some(Instant::now());
+        }
         menu.show(&status.lock().unwrap().clone());
         if !menu.attend() {
             break;
@@ -175,7 +185,7 @@ fn serve(
             Ok(connection) => connection,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 // The Mac can change networks while it waits.
-                if checked.elapsed() >= ADDRESS_INTERVAL {
+                if checked.elapsed() >= CHECK_INTERVAL {
                     status.lock().unwrap().address = local_address();
                     checked = Instant::now();
                 }
@@ -209,11 +219,12 @@ fn announce(pairing: &Pairing, status: &SharedStatus) {
     let address = local_address();
     println!("waiting for a viewer");
     println!("address: {}", address.as_deref().unwrap_or("unknown"));
-    *status.lock().unwrap() = Status {
-        connected: false,
-        address,
-        code: pairing.code().map(String::from),
-    };
+    {
+        let mut status = status.lock().unwrap();
+        status.connected = false;
+        status.address = address;
+        status.code = pairing.code().map(String::from);
+    }
     match pairing.code() {
         Some(code) => println!("code: {code}"),
         None => println!("too many wrong codes: only known viewers, until you start it again"),

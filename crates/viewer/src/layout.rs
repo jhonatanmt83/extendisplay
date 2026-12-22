@@ -26,9 +26,34 @@ pub fn fit(source: (u32, u32), screen: (u32, u32)) -> Rect {
     }
 }
 
+/// Where a point of the screen falls in the image, over the whole range of `u16`.
+/// Points in the black borders count as the nearest edge.
+pub fn locate(image: Rect, point: (i32, i32)) -> (u16, u16) {
+    let scale = |value: i32, start: i32, end: i32| {
+        let last = i64::from((end - start - 1).max(1));
+        let offset = i64::from(value - start).clamp(0, last);
+        (offset * i64::from(u16::MAX) / last) as u16
+    };
+    (
+        scale(point.0, image.left, image.right),
+        scale(point.1, image.top, image.bottom),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locates_the_pen_in_the_image() {
+        let image = fit((1920, 1080), (2880, 1800));
+        assert_eq!(locate(image, (0, 90)), (0, 0));
+        assert_eq!(locate(image, (2879, 1709)), (u16::MAX, u16::MAX));
+        assert_eq!(locate(image, (-5, 0)), (0, 0));
+        assert_eq!(locate(image, (3000, 1799)), (u16::MAX, u16::MAX));
+        let (x, y) = locate(image, (1440, 900));
+        assert!(x.abs_diff(32_768) < 20 && y.abs_diff(32_768) < 25);
+    }
 
     #[test]
     fn keeps_the_proportions_and_centers() {

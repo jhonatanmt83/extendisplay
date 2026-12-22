@@ -3,7 +3,7 @@
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use protocol::secure::SecureWriter;
 use protocol::{HostMessage, ViewerMessage};
@@ -16,7 +16,9 @@ use windows::Win32::System::Power::{
 use crate::connection::{Connection, Failure, Input};
 use crate::decoder::{Decoder, Picture};
 use crate::gpu::Gpu;
+use crate::layout::fit;
 use crate::pacing;
+use crate::pen::translate;
 use crate::renderer::Renderer;
 use crate::window::{Closer, Window};
 
@@ -33,6 +35,8 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     } = connection;
     let window = Window::open()?;
     let (closer, screen) = (window.closer(), window.size);
+    let output = send(output, stream.try_clone()?);
+    let pen = output.clone();
     let closing = Arc::new(AtomicBool::new(false));
     let video = {
         let closing = Arc::clone(&closing);
@@ -45,11 +49,33 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
         })
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
-    window.run();
+    let image = fit(size, screen);
+    window.run(move |reading| {
+        // Fails only if the connection ended, and the video thread reports that.
+        let _ = pen.send(match reading {
+            Some(reading) => ViewerMessage::Pen(translate(&reading, image)),
+            None => ViewerMessage::PenAway,
+        });
+    });
     unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     closing.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     video.join().map_err(|_| "the video thread crashed")?
+}
+
+/// Sends on its own thread, so a slow network freezes neither the window nor the video.
+fn send(mut output: SecureWriter<TcpStream>, stream: TcpStream) -> Sender<ViewerMessage> {
+    let (messages, outbox) = mpsc::channel::<ViewerMessage>();
+    std::thread::spawn(move || {
+        for message in outbox {
+            if message.write(&mut output).is_err() {
+                // Ends the reading side too.
+                let _ = stream.shutdown(Shutdown::Both);
+                break;
+            }
+        }
+    });
+    messages
 }
 
 /// Receives on its own thread, so the video thread knows if newer messages are waiting.
@@ -71,7 +97,7 @@ fn receive(mut input: Input) -> Receiver<Result<HostMessage, String>> {
 
 fn play(
     input: Input,
-    mut output: SecureWriter<TcpStream>,
+    output: Sender<ViewerMessage>,
     window: Closer,
     source: (u32, u32),
     screen: (u32, u32),
@@ -101,10 +127,9 @@ fn play(
             renderer.show(&picture).map_err(step("show a frame"))?;
             held -= 1;
             skipped_in_a_row = 0;
-            ViewerMessage::Presented {
+            output.send(ViewerMessage::Presented {
                 frame: picture.frame,
-            }
-            .write(&mut output)?;
+            })?;
         }
         let message = match next {
             Some(message) => message,
@@ -113,7 +138,7 @@ fn play(
         let (id, data) = match message {
             HostMessage::Frame { id, data } => (id, data),
             HostMessage::Ping => {
-                ViewerMessage::Pong.write(&mut output)?;
+                output.send(ViewerMessage::Pong)?;
                 continue;
             }
             _ => return Err("the Mac sent an unexpected message".into()),
@@ -129,7 +154,7 @@ fn play(
         for frame in skipped {
             held -= 1;
             skipped_in_a_row += 1;
-            ViewerMessage::Skipped { frame }.write(&mut output)?;
+            output.send(ViewerMessage::Skipped { frame })?;
         }
         if held > MAX_HELD_FRAMES {
             return Err(format!("the decoder is holding {held} frames").into());
