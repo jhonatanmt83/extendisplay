@@ -1,0 +1,13 @@
+[package]
+name = "virtual-display-poc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+dispatch2 = { version = "0.3", features = ["objc2"] }
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"

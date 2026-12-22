@@ -1,0 +1,9 @@
+[package]
+name = "pen-injection-poc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
