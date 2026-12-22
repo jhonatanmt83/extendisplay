@@ -16,6 +16,7 @@ pub struct Reading {
     /// Degrees.
     pub tilt: (i32, i32),
     pub touching: bool,
+    pub button: bool,
 }
 
 pub fn translate(reading: &Reading, image: Rect) -> Pen {
@@ -33,6 +34,7 @@ pub fn translate(reading: &Reading, image: Rect) -> Pen {
         tilt_x: degrees(reading.tilt.0),
         tilt_y: degrees(reading.tilt.1),
         touching: reading.touching,
+        button: reading.button,
     }
 }
 
@@ -50,6 +52,7 @@ mod tests {
                 pressure,
                 tilt: (0, 0),
                 touching,
+                button: false,
             };
             translate(&reading, image).pressure
         };

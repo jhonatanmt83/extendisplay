@@ -4,6 +4,7 @@
 //! macOS grants its permissions to this app only and not to the terminal.
 //! With `--pattern`, it covers the display with a moving test pattern.
 
+mod finger;
 mod gate;
 mod menu;
 mod pairing;

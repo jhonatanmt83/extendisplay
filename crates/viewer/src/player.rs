@@ -13,14 +13,15 @@ use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 
-use crate::connection::{Connection, Failure, Input};
+use crate::connection::{self, Connection, Failure};
 use crate::decoder::{Decoder, Picture};
 use crate::gpu::Gpu;
-use crate::layout::fit;
+use crate::layout::{Rect, fit, locate};
 use crate::pacing;
 use crate::pen::translate;
 use crate::renderer::Renderer;
-use crate::window::{Closer, Window};
+use crate::touch::{Gesture, Touch};
+use crate::window::{Closer, Input, Window};
 
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
 const MAX_HELD_FRAMES: u32 = 3;
@@ -36,7 +37,7 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     let window = Window::open()?;
     let (closer, screen) = (window.closer(), window.size);
     let output = send(output, stream.try_clone()?);
-    let pen = output.clone();
+    let commands = output.clone();
     let closing = Arc::new(AtomicBool::new(false));
     let video = {
         let closing = Arc::clone(&closing);
@@ -50,17 +51,50 @@ pub fn run(connection: Connection) -> Result<(), Failure> {
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
     let image = fit(size, screen);
-    window.run(move |reading| {
-        // Fails only if the connection ended, and the video thread reports that.
-        let _ = pen.send(match reading {
-            Some(reading) => ViewerMessage::Pen(translate(&reading, image)),
-            None => ViewerMessage::PenAway,
-        });
+    let mut touch = Touch::default();
+    window.run(move |input| {
+        let gestures = match input {
+            Input::Pen(_) => touch.pen(true),
+            Input::PenAway => touch.pen(false),
+            Input::Finger {
+                id,
+                point,
+                touching,
+            } => touch.finger(id, point, touching),
+            Input::FingerCancelled(id) => touch.cancel(id),
+        };
+        // First ends what the fingers were doing, then moves the pen.
+        let fingers = gestures.into_iter().map(|gesture| message(gesture, image));
+        let pen = match input {
+            Input::Pen(reading) => Some(ViewerMessage::Pen(translate(&reading, image))),
+            Input::PenAway => Some(ViewerMessage::PenAway),
+            Input::Finger { .. } | Input::FingerCancelled(_) => None,
+        };
+        for message in fingers.chain(pen) {
+            // Fails only if the connection ended, and the video thread reports that.
+            let _ = commands.send(message);
+        }
     });
     unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     closing.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     video.join().map_err(|_| "the video thread crashed")?
+}
+
+fn message(gesture: Gesture, image: Rect) -> ViewerMessage {
+    let finger = |point, touching| {
+        let (x, y) = locate(image, point);
+        ViewerMessage::Finger { x, y, touching }
+    };
+    match gesture {
+        Gesture::Press(point) | Gesture::Drag(point) => finger(point, true),
+        Gesture::Lift(point) => finger(point, false),
+        Gesture::Scroll(point) => {
+            let (x, y) = locate(image, point);
+            ViewerMessage::Scroll { x, y }
+        }
+        Gesture::ScrollEnd => ViewerMessage::ScrollEnd,
+    }
 }
 
 /// Sends on its own thread, so a slow network freezes neither the window nor the video.
@@ -80,7 +114,7 @@ fn send(mut output: SecureWriter<TcpStream>, stream: TcpStream) -> Sender<Viewer
 
 /// Receives on its own thread, so the video thread knows if newer messages are waiting.
 /// The host limits how many can wait here.
-fn receive(mut input: Input) -> Receiver<Result<HostMessage, String>> {
+fn receive(mut input: connection::Input) -> Receiver<Result<HostMessage, String>> {
     let (messages, inbox) = mpsc::channel();
     std::thread::spawn(move || {
         loop {
@@ -96,7 +130,7 @@ fn receive(mut input: Input) -> Receiver<Result<HostMessage, String>> {
 }
 
 fn play(
-    input: Input,
+    input: connection::Input,
     output: Sender<ViewerMessage>,
     window: Closer,
     source: (u32, u32),

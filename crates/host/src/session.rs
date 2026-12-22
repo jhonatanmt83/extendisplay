@@ -138,6 +138,18 @@ pub fn run(
                         tablet.moved(pen);
                         continue;
                     }
+                    Ok(ViewerMessage::Finger { x, y, touching }) => {
+                        tablet.finger(x, y, touching);
+                        continue;
+                    }
+                    Ok(ViewerMessage::Scroll { x, y }) => {
+                        tablet.scroll(x, y);
+                        continue;
+                    }
+                    Ok(ViewerMessage::ScrollEnd) => {
+                        tablet.end_scroll();
+                        continue;
+                    }
                     Ok(ViewerMessage::PenAway) => {
                         tablet.away();
                         continue;

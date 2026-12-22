@@ -5,23 +5,37 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerPenInfoHistory, GetPointerType, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
+    GetPointerInfo, GetPointerPenInfoHistory, GetPointerType, POINTER_FLAG_CANCELED,
+    POINTER_FLAG_INCONTACT, POINTER_INFO, POINTER_PEN_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{BOOL, Result, w};
 
 use crate::pen::Reading;
 
 /// Windows can group more samples than these, but never does at this rate.
 const MAX_GROUPED: usize = 64;
 
-type PenHandler = Box<dyn Fn(Option<Reading>)>;
+#[derive(Clone, Copy)]
+pub enum Input {
+    Pen(Reading),
+    PenAway,
+    Finger {
+        id: u32,
+        point: (i32, i32),
+        touching: bool,
+    },
+    FingerCancelled(u32),
+}
+
+type InputHandler = Box<dyn FnMut(Input)>;
 
 thread_local! {
     /// Windows calls `on_message` without a way to pass it anything of ours.
-    static ON_PEN: RefCell<Option<PenHandler>> = const { RefCell::new(None) };
+    static ON_INPUT: RefCell<Option<InputHandler>> = const { RefCell::new(None) };
     static NEAR_PEN: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
@@ -64,6 +78,28 @@ impl Window {
                 None,
             )?;
             let _ = SetForegroundWindow(handle);
+            // The Mac shows its own answer to each touch. Nothing breaks if these stay.
+            let off = BOOL(0);
+            for feedback in [
+                FEEDBACK_TOUCH_CONTACTVISUALIZATION,
+                FEEDBACK_TOUCH_TAP,
+                FEEDBACK_TOUCH_DOUBLETAP,
+                FEEDBACK_TOUCH_PRESSANDHOLD,
+                FEEDBACK_TOUCH_RIGHTTAP,
+                FEEDBACK_PEN_BARRELVISUALIZATION,
+                FEEDBACK_PEN_TAP,
+                FEEDBACK_PEN_DOUBLETAP,
+                FEEDBACK_PEN_PRESSANDHOLD,
+                FEEDBACK_PEN_RIGHTTAP,
+            ] {
+                let _ = SetWindowFeedbackSetting(
+                    handle,
+                    feedback,
+                    0,
+                    size_of::<BOOL>() as u32,
+                    Some((&raw const off).cast()),
+                );
+            }
             Ok(Self {
                 handle,
                 size: (width as u32, height as u32),
@@ -75,9 +111,9 @@ impl Window {
         Closer(self.handle.0 as isize)
     }
 
-    /// Returns when the window closes. The handler gets `None` when the pen goes away.
-    pub fn run(&self, on_pen: impl Fn(Option<Reading>) + 'static) {
-        ON_PEN.set(Some(Box::new(on_pen)));
+    /// Returns when the window closes.
+    pub fn run(&self, on_input: impl FnMut(Input) + 'static) {
+        ON_INPUT.set(Some(Box::new(on_input)));
         NEAR_PEN.set(None);
         let mut message = MSG::default();
         unsafe {
@@ -86,7 +122,7 @@ impl Window {
                 DispatchMessageW(&message);
             }
         }
-        ON_PEN.set(None);
+        ON_INPUT.set(None);
     }
 }
 
@@ -114,11 +150,11 @@ extern "system" fn on_message(
                 LRESULT(0)
             }
             WM_POINTERENTER | WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP
-                if is_pen(pointer(wparam)) =>
+                if kind(pointer(wparam)) == Some(PT_PEN) =>
             {
                 NEAR_PEN.set(Some(pointer(wparam)));
                 for reading in readings(pointer(wparam)) {
-                    notify(Some(reading));
+                    notify(Input::Pen(reading));
                 }
                 LRESULT(0)
             }
@@ -126,7 +162,18 @@ extern "system" fn on_message(
                 if NEAR_PEN.get() == Some(pointer(wparam)) =>
             {
                 NEAR_PEN.set(None);
-                notify(None);
+                notify(Input::PenAway);
+                LRESULT(0)
+            }
+            WM_POINTERDOWN
+            | WM_POINTERUPDATE
+            | WM_POINTERUP
+            | WM_POINTERLEAVE
+            | WM_POINTERCAPTURECHANGED
+                if kind(pointer(wparam)) == Some(PT_TOUCH) =>
+            {
+                let gone = matches!(message, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED);
+                notify(finger(pointer(wparam), gone));
                 LRESULT(0)
             }
             WM_SETCURSOR => {
@@ -142,10 +189,10 @@ extern "system" fn on_message(
     }
 }
 
-fn notify(reading: Option<Reading>) {
-    ON_PEN.with_borrow(|handler| {
+fn notify(input: Input) {
+    ON_INPUT.with_borrow_mut(|handler| {
         if let Some(handler) = handler {
-            handler(reading);
+            handler(input);
         }
     });
 }
@@ -154,9 +201,23 @@ fn pointer(wparam: WPARAM) -> u32 {
     (wparam.0 & 0xffff) as u32
 }
 
-fn is_pen(pointer: u32) -> bool {
+fn kind(pointer: u32) -> Option<POINTER_INPUT_TYPE> {
     let mut kind = POINTER_INPUT_TYPE::default();
-    unsafe { GetPointerType(pointer, &mut kind) }.is_ok() && kind == PT_PEN
+    unsafe { GetPointerType(pointer, &mut kind) }.ok()?;
+    Some(kind)
+}
+
+fn finger(id: u32, gone: bool) -> Input {
+    let mut info = POINTER_INFO::default();
+    let known = unsafe { GetPointerInfo(id, &mut info) }.is_ok();
+    if gone || !known || info.pointerFlags.contains(POINTER_FLAG_CANCELED) {
+        return Input::FingerCancelled(id);
+    }
+    Input::Finger {
+        id,
+        point: (info.ptPixelLocation.x, info.ptPixelLocation.y),
+        touching: info.pointerFlags.contains(POINTER_FLAG_INCONTACT),
+    }
 }
 
 /// Everything the pen did since the last message, oldest first.
@@ -183,6 +244,7 @@ fn reading(pen: &POINTER_PEN_INFO) -> Reading {
             .pointerInfo
             .pointerFlags
             .contains(POINTER_FLAG_INCONTACT),
+        button: pen.penFlags & PEN_FLAG_BARREL != 0,
     }
 }
 

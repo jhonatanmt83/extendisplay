@@ -12,7 +12,7 @@ pub mod store;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const DEFAULT_PORT: u16 = 45800;
 
 /// The host sends a `Ping` this often, so silence means the other side is gone.
@@ -39,6 +39,18 @@ pub enum ViewerMessage {
     Pen(Pen),
     /// The pen is too far to be detected.
     PenAway,
+    /// One finger that clicks and drags. Not touching means that it was lifted.
+    Finger {
+        x: u16,
+        y: u16,
+        touching: bool,
+    },
+    /// Where the middle of two fingers is while they scroll.
+    Scroll {
+        x: u16,
+        y: u16,
+    },
+    ScrollEnd,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,6 +66,8 @@ pub struct Pen {
     pub tilt_y: i8,
     /// False while the pen hovers.
     pub touching: bool,
+    /// The side button is pressed.
+    pub button: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,10 +101,17 @@ impl ViewerMessage {
                     &pen.pressure.to_be_bytes(),
                     &pen.tilt_x.to_be_bytes(),
                     &pen.tilt_y.to_be_bytes(),
-                    &[pen.touching.into()],
+                    &[pen.touching.into(), pen.button.into()],
                 ],
             ),
             Self::PenAway => send(out, 6, &[]),
+            Self::Finger { x, y, touching } => send(
+                out,
+                7,
+                &[&x.to_be_bytes(), &y.to_be_bytes(), &[(*touching).into()]],
+            ),
+            Self::Scroll { x, y } => send(out, 8, &[&x.to_be_bytes(), &y.to_be_bytes()]),
+            Self::ScrollEnd => send(out, 9, &[]),
         }
     }
 
@@ -112,13 +133,20 @@ impl ViewerMessage {
                 pressure: u16::from_be_bytes(fields.take()?),
                 tilt_x: i8::from_be_bytes(fields.take()?),
                 tilt_y: i8::from_be_bytes(fields.take()?),
-                touching: match fields.take()? {
-                    [0] => false,
-                    [1] => true,
-                    _ => return Err(invalid("invalid pen state")),
-                },
+                touching: fields.flag()?,
+                button: fields.flag()?,
             }),
             6 => Self::PenAway,
+            7 => Self::Finger {
+                x: u16::from_be_bytes(fields.take()?),
+                y: u16::from_be_bytes(fields.take()?),
+                touching: fields.flag()?,
+            },
+            8 => Self::Scroll {
+                x: u16::from_be_bytes(fields.take()?),
+                y: u16::from_be_bytes(fields.take()?),
+            },
+            9 => Self::ScrollEnd,
             _ => return Err(invalid("unknown message kind")),
         };
         fields.finish()?;
@@ -197,6 +225,14 @@ impl<'a> Fields<'a> {
         Ok(*field)
     }
 
+    fn flag(&mut self) -> io::Result<bool> {
+        match self.take()? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(invalid("a flag is neither on nor off")),
+        }
+    }
+
     fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.0)
     }
@@ -232,8 +268,20 @@ mod tests {
                 tilt_x: -60,
                 tilt_y: 45,
                 touching: true,
+                button: false,
+            }),
+            ViewerMessage::Pen(Pen {
+                button: true,
+                ..Pen::default()
             }),
             ViewerMessage::PenAway,
+            ViewerMessage::Finger {
+                x: 3,
+                y: 60_000,
+                touching: true,
+            },
+            ViewerMessage::Scroll { x: 60_000, y: 4 },
+            ViewerMessage::ScrollEnd,
         ];
         let mut wire = Vec::new();
         for message in &messages {
@@ -276,11 +324,11 @@ mod tests {
             // Empty, oversized, unknown kind, short and long.
             &[0, 0, 0, 0][..],
             &[0xff, 0xff, 0xff, 0xff],
-            &[0, 0, 0, 1, 9],
+            &[0, 0, 0, 1, 99],
             &[0, 0, 0, 3, 2, 0, 0],
             &[0, 0, 0, 6, 2, 0, 0, 0, 0, 0],
             // A pen that neither touches nor hovers.
-            &[0, 0, 0, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            &[0, 0, 0, 11, 5, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0],
         ] {
             let error = ViewerMessage::read(&mut &wire[..]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{wire:?}");

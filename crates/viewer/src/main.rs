@@ -19,6 +19,8 @@ mod pen;
 mod player;
 #[cfg(windows)]
 mod renderer;
+#[cfg(any(windows, test))]
+mod touch;
 #[cfg(windows)]
 mod window;
 
