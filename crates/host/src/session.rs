@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -15,7 +15,8 @@ use capture_poc::stats::percentile;
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMTime;
 use objc2_core_video::CVImageBuffer;
-use protocol::{HostMessage, PING_INTERVAL, Rejection, SILENCE_LIMIT, VERSION, ViewerMessage};
+use protocol::secure::{self, Accepted};
+use protocol::{HostMessage, PING_INTERVAL, SILENCE_LIMIT, ViewerMessage};
 
 use crate::gate::Gate;
 use crate::pairing::Pairing;
@@ -56,26 +57,24 @@ pub fn run(
     stream
         .set_write_timeout(Some(SILENCE_LIMIT))
         .map_err(network)?;
-    let mut writer = stream;
-
-    let mut greeting = DeadlineReader {
-        stream,
-        deadline: Instant::now() + SILENCE_LIMIT,
+    let mut connection = Connection {
+        stream: stream.try_clone().map_err(network)?,
+        deadline: Some(Instant::now() + SILENCE_LIMIT),
     };
-    if let Some(rejection) = greet(&mut greeting, pairing)? {
-        HostMessage::Rejected(rejection)
-            .write(&mut writer)
-            .map_err(network)?;
-        return Err(match rejection {
-            Rejection::Version => "the viewer has another version".into(),
-            Rejection::Code => "wrong code".into(),
-        });
+    let (session, accepted) =
+        secure::accept(&mut connection, &pairing.identity(), pairing).map_err(|e| e.to_string())?;
+    let (mut reader, mut writer) = session.split(BufReader::new(connection), stream);
+    if ViewerMessage::read(&mut reader).map_err(network)? != ViewerMessage::Ready {
+        return Err("the viewer sent an unexpected message".into());
     }
     // Without frames to confirm, the viewer still answers the pings.
-    stream
-        .set_read_timeout(Some(SILENCE_LIMIT))
-        .map_err(network)?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(network)?);
+    reader.get_mut().get_mut().deadline = None;
+    if let Accepted::Paired(viewer) = accepted {
+        pairing
+            .remember(viewer)
+            .map_err(|e| format!("could not remember the viewer: {e}"))?;
+        println!("viewer paired");
+    }
     HostMessage::Welcome {
         width: display.width,
         height: display.height,
@@ -146,7 +145,7 @@ pub fn run(
                         }
                     }
                     Ok(ViewerMessage::Pong) => continue,
-                    Ok(ViewerMessage::Hello { .. }) => {
+                    Ok(ViewerMessage::Ready) => {
                         break "the viewer sent an unexpected message".to_string();
                     }
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
@@ -219,15 +218,17 @@ pub fn run(
     Ok(reason)
 }
 
-/// Limits the total time of a message, not only the time between its bytes.
-struct DeadlineReader<'a> {
-    stream: &'a TcpStream,
-    deadline: Instant,
+/// Until it has no deadline, limits the total time and not only each silence.
+struct Connection {
+    stream: TcpStream,
+    deadline: Option<Instant>,
 }
 
-impl Read for DeadlineReader<'_> {
+impl Read for Connection {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.deadline.map_or(SILENCE_LIMIT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -236,16 +237,13 @@ impl Read for DeadlineReader<'_> {
     }
 }
 
-fn greet(reader: &mut impl Read, pairing: &mut Pairing) -> Result<Option<Rejection>, String> {
-    match ViewerMessage::read(reader) {
-        Ok(ViewerMessage::Hello { version, .. }) if version != VERSION => {
-            Ok(Some(Rejection::Version))
-        }
-        Ok(ViewerMessage::Hello { code, .. }) => {
-            Ok((!pairing.accepts(&code)).then_some(Rejection::Code))
-        }
-        Ok(_) => Err("the viewer did not introduce itself".into()),
-        Err(e) => Err(format!("the viewer did not introduce itself: {e}")),
+impl Write for Connection {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -326,7 +324,6 @@ impl fmt::Display for Report {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::net::TcpListener;
 
     use super::*;
@@ -337,18 +334,16 @@ mod tests {
         let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         std::thread::spawn(move || {
-            // A valid length, then one byte at a time.
-            let _ = slow.write_all(&[0, 0, 0, 200]);
             while slow.write_all(&[1]).is_ok() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
         let start = Instant::now();
-        let mut reader = DeadlineReader {
-            stream: &stream,
-            deadline: start + Duration::from_millis(200),
+        let mut connection = Connection {
+            stream,
+            deadline: Some(start + Duration::from_millis(200)),
         };
-        assert!(greet(&mut reader, &mut Pairing::new().unwrap()).is_err());
+        assert!(connection.read_exact(&mut [0; 200]).is_err());
         assert!(start.elapsed() < Duration::from_secs(1));
     }
 

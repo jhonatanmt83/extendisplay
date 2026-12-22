@@ -3,3 +3,14 @@ name = "protocol"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+snow = { version = "0.10.3", default-features = false, features = [
+    "default-resolver",
+    "std",
+    "use-blake2",
+    "use-chacha20poly1305",
+    "use-curve25519",
+    "use-getrandom",
+] }
+spake2 = "0.4.0"

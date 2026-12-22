@@ -1,6 +1,6 @@
 //! Shows the Mac's virtual display full screen. Esc closes it.
 //!
-//! Usage: `viewer [ADDRESS CODE]`. It asks for whatever is missing.
+//! Usage: `viewer [ADDRESS [CODE]]`. The code is only needed the first time.
 
 #[cfg(windows)]
 mod app;

@@ -3,12 +3,15 @@
 use std::error::Error;
 use std::io::{self, BufReader, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use protocol::{DEFAULT_PORT, HostMessage, Rejection, SILENCE_LIMIT, VERSION, ViewerMessage};
+use protocol::secure::{self, Refusal, SecureReader, SecureWriter, Session};
+use protocol::store::Store;
+use protocol::{DEFAULT_PORT, HostMessage, SILENCE_LIMIT, ViewerMessage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{
@@ -21,6 +24,7 @@ use crate::pacing;
 use crate::renderer::Renderer;
 use crate::window::{Closer, Window};
 
+type Input = SecureReader<BufReader<TcpStream>>;
 type Failure = Box<dyn Error + Send + Sync>;
 
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
@@ -42,32 +46,24 @@ pub fn main() -> ExitCode {
 fn run() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
     let address = args.next().map_or_else(|| ask("Mac address: "), Ok)?;
-    let code = args.next().map_or_else(|| ask("Code: "), Ok)?;
+    let code = args.next();
     if args.next().is_some() {
-        return Err("usage: viewer [ADDRESS CODE]".into());
+        return Err("usage: viewer [ADDRESS [CODE]]".into());
     }
     let address: IpAddr = address
         .trim()
         .parse()
         .map_err(|_| "the address must look like 192.168.1.20")?;
 
-    let mut stream =
-        TcpStream::connect_timeout(&SocketAddr::new(address, DEFAULT_PORT), SILENCE_LIMIT)
-            .map_err(|e| format!("could not reach the Mac: {e}"))?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(SILENCE_LIMIT))?;
-    ViewerMessage::Hello {
-        version: VERSION,
-        code: code.trim().to_string(),
-    }
-    .write(&mut stream)?;
-    let mut input = BufReader::with_capacity(256 * 1024, stream.try_clone()?);
+    let address = SocketAddr::new(address, DEFAULT_PORT);
+    let folder = std::env::var_os("LOCALAPPDATA").ok_or("no folder for application data")?;
+    let mut store = Store::open(&Path::new(&folder).join("Extendisplay"))?;
+    let (stream, session) = connect(address, code, &mut store)?;
+    let input = BufReader::with_capacity(256 * 1024, stream.try_clone()?);
+    let (mut input, mut output) = session.split(input, stream.try_clone()?);
+    ViewerMessage::Ready.write(&mut output)?;
     let source = match HostMessage::read(&mut input)? {
         HostMessage::Welcome { width, height } => (width, height),
-        HostMessage::Rejected(Rejection::Code) => return Err("wrong code".into()),
-        HostMessage::Rejected(Rejection::Version) => {
-            return Err("the Mac runs another version".into());
-        }
         HostMessage::Frame { .. } | HostMessage::Ping => {
             return Err("the Mac sent an unexpected message".into());
         }
@@ -78,7 +74,7 @@ fn run() -> Result<(), Failure> {
     let (closer, screen) = (window.closer(), window.size);
     let closing = Arc::new(AtomicBool::new(false));
     let video = {
-        let (closing, output) = (Arc::clone(&closing), stream.try_clone()?);
+        let closing = Arc::clone(&closing);
         std::thread::spawn(move || {
             let result = play(input, output, closer, source, screen);
             // Closing the window interrupts the video, which is not an error.
@@ -94,9 +90,39 @@ fn run() -> Result<(), Failure> {
     video.join().map_err(|_| "the video thread crashed")?
 }
 
+/// Without a code, tries the Macs it knows and then asks for one.
+fn connect(
+    address: SocketAddr,
+    code: Option<String>,
+    store: &mut Store,
+) -> Result<(TcpStream, Session), Failure> {
+    let open = || -> Result<TcpStream, Failure> {
+        let stream = TcpStream::connect_timeout(&address, SILENCE_LIMIT)
+            .map_err(|e| format!("could not reach the Mac: {e}"))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(SILENCE_LIMIT))?;
+        Ok(stream)
+    };
+    if code.is_none() {
+        for host in store.trusted() {
+            let mut stream = open()?;
+            match secure::resume(&mut stream, &store.identity, host) {
+                Ok(session) => return Ok((stream, session)),
+                Err(secure::Error::Refused(Refusal::NotTrusted)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let code = code.map_or_else(|| ask("Code: "), Ok)?;
+    let mut stream = open()?;
+    let (session, host) = secure::pair(&mut stream, &store.identity, code.trim())?;
+    store.trust(host)?;
+    Ok((stream, session))
+}
+
 /// Receives on its own thread, so the video thread knows if newer messages are waiting.
 /// The host limits how many can wait here.
-fn receive(mut input: BufReader<TcpStream>) -> Receiver<Result<HostMessage, String>> {
+fn receive(mut input: Input) -> Receiver<Result<HostMessage, String>> {
     let (messages, inbox) = mpsc::channel();
     std::thread::spawn(move || {
         loop {
@@ -112,8 +138,8 @@ fn receive(mut input: BufReader<TcpStream>) -> Receiver<Result<HostMessage, Stri
 }
 
 fn play(
-    input: BufReader<TcpStream>,
-    mut output: TcpStream,
+    input: Input,
+    mut output: SecureWriter<TcpStream>,
     window: Closer,
     source: (u32, u32),
     screen: (u32, u32),

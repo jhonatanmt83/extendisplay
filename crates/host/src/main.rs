@@ -20,6 +20,7 @@ use objc2_core_foundation::CGSize;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use pairing::Pairing;
 use protocol::DEFAULT_PORT;
+use protocol::store::Store;
 use session::Display;
 use virtual_display_poc::displays::{active_displays, pump, wait_until};
 use virtual_display_poc::virtual_display::{Config, VirtualDisplay};
@@ -62,7 +63,10 @@ fn run() -> Result<(), String> {
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT))
         .map_err(|e| format!("could not listen on port {DEFAULT_PORT}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let pairing = Pairing::new().map_err(|e| format!("could not create a code: {e}"))?;
+    let home = std::env::home_dir().ok_or("no home folder")?;
+    let store = Store::open(&home.join("Library/Application Support/Extendisplay"))
+        .map_err(|e| format!("could not open the keys of this computer: {e}"))?;
+    let pairing = Pairing::new(store).map_err(|e| format!("could not create a code: {e}"))?;
 
     let virtual_display = VirtualDisplay::create(&Config {
         name: "Extendisplay",
@@ -141,10 +145,6 @@ fn serve(
             Ok(reason) => println!("session ended: {reason}"),
             Err(reason) => eprintln!("session failed: {reason}"),
         }
-        if pairing.exhausted() {
-            // A new code would give whoever is guessing five more attempts, without end.
-            return Err("too many wrong codes, run it again to get a new one".into());
-        }
         if !stop.load(Ordering::SeqCst) {
             announce(&pairing);
         }
@@ -156,7 +156,10 @@ fn announce(pairing: &Pairing) {
     let address = local_address().map_or("unknown".into(), |ip| ip.to_string());
     println!("waiting for a viewer");
     println!("address: {address}");
-    println!("code: {}", pairing.code());
+    match pairing.code() {
+        Some(code) => println!("code: {code}"),
+        None => println!("too many wrong codes: only known viewers, until you start it again"),
+    }
 }
 
 /// Asks the system which address it would use to go out. Sends nothing.
@@ -169,45 +172,45 @@ fn local_address() -> io::Result<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use std::net::TcpStream;
-    use std::time::Instant;
 
-    use protocol::{HostMessage, Rejection, VERSION, ViewerMessage};
+    use protocol::secure::{Error, Identity, Refusal, pair};
 
     use super::*;
+    use crate::pairing::tests::Scratch;
 
     #[test]
-    fn stops_accepting_after_too_many_wrong_codes() {
+    fn stops_pairing_after_too_many_wrong_codes() {
+        let scratch = Scratch::new("serve");
+        let pairing = scratch.pairing();
+        let code = pairing.code().unwrap().to_string();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let server = {
             let stop = Arc::clone(&stop);
-            // A rejected viewer never reaches the display, so it does not have to exist.
+            // A refused viewer never reaches the display, so it does not have to exist.
             let display = Display {
                 id: 0,
                 width: WIDTH,
                 height: HEIGHT,
                 fps: FPS,
             };
-            std::thread::spawn(move || serve(&listener, &display, Pairing::new().unwrap(), &stop))
+            std::thread::spawn(move || serve(&listener, &display, pairing, &stop))
         };
-        for _ in 0..5 {
+        let viewer = Identity::generate().unwrap();
+        let attempt = |code: &str| {
             let mut stream = TcpStream::connect(address).unwrap();
-            let hello = ViewerMessage::Hello {
-                version: VERSION,
-                code: "wrong".into(),
-            };
-            hello.write(&mut stream).unwrap();
-            let answer = HostMessage::read(&mut stream).unwrap();
-            assert_eq!(answer, HostMessage::Rejected(Rejection::Code));
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !server.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let stopped_by_itself = server.is_finished();
+            match pair(&mut stream, &viewer, code) {
+                Err(Error::Refused(refusal)) => Some(refusal),
+                _ => None,
+            }
+        };
+        let wrong: Vec<_> = (0..5).map(|_| attempt("wrong")).collect();
+        let right = attempt(&code);
         stop.store(true, Ordering::SeqCst);
-        assert!(server.join().unwrap().is_err() && stopped_by_itself);
+        server.join().unwrap().unwrap();
+        assert_eq!(wrong, [Some(Refusal::WrongCode); 5]);
+        assert_eq!(right, Some(Refusal::PairingClosed));
     }
 }
