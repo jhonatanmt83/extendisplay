@@ -51,7 +51,7 @@ fn run() -> Result<(), String> {
         _ => return Err(usage()),
     };
     let seconds = match options.first() {
-        Some(seconds) => seconds.parse().map_err(|_| usage())?,
+        Some(seconds) => seconds.parse::<u32>().map_err(|_| usage())?.into(),
         None => DEFAULT_SECONDS,
     };
     let max_fps = match options.get(1) {
@@ -188,6 +188,9 @@ fn run() -> Result<(), String> {
     stopped?;
     if stats.encode.is_empty() {
         return Err("no frames were encoded".into());
+    }
+    if !stats.errors.is_empty() {
+        return Err("the recording is incomplete".into());
     }
     Ok(())
 }
