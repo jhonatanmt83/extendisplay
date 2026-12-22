@@ -80,7 +80,12 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
 fn write(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = folder.join(format!("{name}.new"));
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Only a new file gets the permissions below.
+    match fs::remove_file(&temporary) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    options.write(true).create_new(true);
     // On Windows, the user's profile folder is already private.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -140,6 +145,20 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&folder.0), 0o700);
         assert_eq!(mode(&folder.0.join(IDENTITY)), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_temporary_file_does_not_loosen_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new("leftover");
+        let mut store = Store::open(&folder.0).unwrap();
+        let temporary = folder.0.join("trusted.new");
+        fs::write(&temporary, b"x").unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).unwrap();
+        store.trust([1; 32]).unwrap();
+        let mode = fs::metadata(folder.0.join(TRUSTED)).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
     }
 
     #[test]

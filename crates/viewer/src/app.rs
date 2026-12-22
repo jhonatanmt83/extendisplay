@@ -90,7 +90,7 @@ fn run() -> Result<(), Failure> {
     video.join().map_err(|_| "the video thread crashed")?
 }
 
-/// Without a code, tries the Macs it knows and then asks for one.
+/// Tries the Macs it knows first, so a repeated command does not spend an attempt.
 fn connect(
     address: SocketAddr,
     code: Option<String>,
@@ -103,15 +103,16 @@ fn connect(
         stream.set_read_timeout(Some(SILENCE_LIMIT))?;
         Ok(stream)
     };
-    if code.is_none() {
-        for host in store.trusted() {
-            let mut stream = open()?;
-            match secure::resume(&mut stream, &store.identity, host) {
-                Ok(session) => return Ok((stream, session)),
-                Err(secure::Error::Refused(Refusal::NotTrusted)) => {}
-                Err(error) => return Err(error.into()),
-            }
+    for host in store.trusted() {
+        let mut stream = open()?;
+        match secure::resume(&mut stream, &store.identity, host) {
+            Ok(session) => return Ok((stream, session)),
+            Err(secure::Error::Refused(Refusal::NotTrusted)) => {}
+            Err(error) => return Err(error.into()),
         }
+    }
+    if !store.trusted().is_empty() {
+        println!("warning: this is not a Mac you already paired, or it forgot this computer");
     }
     let code = code.map_or_else(|| ask("Code: "), Ok)?;
     let mut stream = open()?;
