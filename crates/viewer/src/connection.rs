@@ -17,7 +17,7 @@ pub enum Access {
     Code(String),
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub struct Connection {
     pub host: PublicKey,
     /// Size of the display in pixels.
