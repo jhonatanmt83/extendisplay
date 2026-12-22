@@ -2,6 +2,7 @@
 
 mod decoder;
 mod events;
+mod layer;
 mod parameters;
 mod window;
 
