@@ -1,82 +1,43 @@
-//! Connects to the host and runs the window and the video threads.
+//! Shows the display of a connected host until the window closes.
 
-use std::error::Error;
-use std::io::{self, BufReader, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
-use std::path::Path;
-use std::process::ExitCode;
+use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use protocol::secure::{self, Refusal, SecureReader, SecureWriter, Session};
-use protocol::store::Store;
-use protocol::{DEFAULT_PORT, HostMessage, SILENCE_LIMIT, ViewerMessage};
+use protocol::secure::SecureWriter;
+use protocol::{HostMessage, ViewerMessage};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 
+use crate::connection::{Connection, Failure, Input};
 use crate::decoder::{Decoder, Picture};
 use crate::gpu::Gpu;
 use crate::pacing;
 use crate::renderer::Renderer;
 use crate::window::{Closer, Window};
 
-type Input = SecureReader<BufReader<TcpStream>>;
-type Failure = Box<dyn Error + Send + Sync>;
-
 /// The host stops at 4 unconfirmed frames, so holding more would freeze the image.
 const MAX_HELD_FRAMES: u32 = 3;
 
-pub fn main() -> ExitCode {
-    let result = run();
-    if let Err(error) = &result {
-        eprintln!("error: {error}");
-    }
-    // Keeps the message readable when the program was opened with a double click.
-    let _ = ask("Press Enter to close");
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
-}
-
-fn run() -> Result<(), Failure> {
-    let mut args = std::env::args().skip(1);
-    let address = args.next().map_or_else(|| ask("Mac address: "), Ok)?;
-    let code = args.next();
-    if args.next().is_some() {
-        return Err("usage: viewer [ADDRESS [CODE]]".into());
-    }
-    let address: IpAddr = address
-        .trim()
-        .parse()
-        .map_err(|_| "the address must look like 192.168.1.20")?;
-
-    let address = SocketAddr::new(address, DEFAULT_PORT);
-    let folder = std::env::var_os("LOCALAPPDATA").ok_or("no folder for application data")?;
-    let mut store = Store::open(&Path::new(&folder).join("Extendisplay"))?;
-    let (stream, session) = connect(address, code, &mut store)?;
-    let input = BufReader::with_capacity(256 * 1024, stream.try_clone()?);
-    let (mut input, mut output) = session.split(input, stream.try_clone()?);
-    ViewerMessage::Ready.write(&mut output)?;
-    let source = match HostMessage::read(&mut input)? {
-        HostMessage::Welcome { width, height } => (width, height),
-        HostMessage::Frame { .. } | HostMessage::Ping => {
-            return Err("the Mac sent an unexpected message".into());
-        }
-    };
-    println!("connected, {}x{}. Esc closes the image", source.0, source.1);
-
+pub fn run(connection: Connection) -> Result<(), Failure> {
+    let Connection {
+        size,
+        input,
+        output,
+        stream,
+        ..
+    } = connection;
     let window = Window::open()?;
     let (closer, screen) = (window.closer(), window.size);
     let closing = Arc::new(AtomicBool::new(false));
     let video = {
         let closing = Arc::clone(&closing);
         std::thread::spawn(move || {
-            let result = play(input, output, closer, source, screen);
+            let result = play(input, output, closer, size, screen);
             // Closing the window interrupts the video, which is not an error.
             let expected = closing.load(Ordering::SeqCst);
             closer.close();
@@ -85,40 +46,10 @@ fn run() -> Result<(), Failure> {
     };
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
     window.run();
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
     closing.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     video.join().map_err(|_| "the video thread crashed")?
-}
-
-/// Tries the Macs it knows first, so a repeated command does not spend an attempt.
-fn connect(
-    address: SocketAddr,
-    code: Option<String>,
-    store: &mut Store,
-) -> Result<(TcpStream, Session), Failure> {
-    let open = || -> Result<TcpStream, Failure> {
-        let stream = TcpStream::connect_timeout(&address, SILENCE_LIMIT)
-            .map_err(|e| format!("could not reach the Mac: {e}"))?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(SILENCE_LIMIT))?;
-        Ok(stream)
-    };
-    for host in store.trusted() {
-        let mut stream = open()?;
-        match secure::resume(&mut stream, &store.identity, host) {
-            Ok(session) => return Ok((stream, session)),
-            Err(secure::Error::Refused(Refusal::NotTrusted)) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if !store.trusted().is_empty() {
-        println!("warning: this is not a Mac you already paired, or it forgot this computer");
-    }
-    let code = code.map_or_else(|| ask("Code: "), Ok)?;
-    let mut stream = open()?;
-    let (session, host) = secure::pair(&mut stream, &store.identity, code.trim())?;
-    store.trust(host)?;
-    Ok((stream, session))
 }
 
 /// Receives on its own thread, so the video thread knows if newer messages are waiting.
@@ -208,12 +139,4 @@ fn play(
 
 fn step(action: &'static str) -> impl Fn(windows::core::Error) -> Failure {
     move |error| format!("could not {action}: {error}").into()
-}
-
-fn ask(prompt: &str) -> io::Result<String> {
-    print!("{prompt}");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(answer)
 }

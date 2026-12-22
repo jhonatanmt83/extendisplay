@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[target.'cfg(windows)'.dependencies]
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 protocol = { path = "../protocol" }
+
+[dev-dependencies]
+egui_kittest = "0.38"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
@@ -20,7 +24,6 @@ features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
-    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]

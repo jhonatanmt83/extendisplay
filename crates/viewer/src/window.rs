@@ -3,9 +3,6 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
@@ -22,7 +19,6 @@ pub struct Closer(isize);
 impl Window {
     pub fn open() -> Result<Self> {
         unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
                 lpfnWndProc: Some(on_message),
@@ -31,9 +27,9 @@ impl Window {
                 lpszClassName: w!("Extendisplay"),
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
-                return Err(windows::core::Error::from_thread());
-            }
+            // Fails if an earlier window already registered it, which is fine:
+            // without a class, creating the window below fails too.
+            RegisterClassW(&class);
             let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
